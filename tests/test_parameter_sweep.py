@@ -182,7 +182,8 @@ def test_parameter_schema_drives_a_form():
     properties = schema["properties"]
 
     assert properties["circuit"]["type"] == "string"
-    assert (properties["circuit"]["minLength"], properties["circuit"]["maxLength"]) == (1, 100_000)
+    assert (properties["circuit"]["minLength"], properties["circuit"]["maxLength"]) == (1, 20_000)
+    assert "at most 20 000 characters" in properties["circuit"]["description"]
     assert (
         "input float" in properties["circuit"]["description"] and "stdgates.inc" in properties["circuit"]["description"]
     )
@@ -233,7 +234,7 @@ def test_valid_forms():
         ({"circuit": 7}, "circuit: the circuit must be given as OpenQASM 3 source text"),
         ({"circuit": ""}, "circuit: the circuit is empty"),
         ({"circuit": " \n\t"}, "circuit: the circuit is empty"),
-        ({"circuit": RY + "// " + "x" * 100_000}, "has 100119 characters; at most 100000 are supported"),
+        ({"circuit": RY + "// " + "x" * 20_000}, "has 20119 characters; at most 20000 are supported"),
         ({"circuit": RY.replace("OPENQASM 3.0;", "OPENQASM 2.0;")}, "circuit: the circuit says it is OpenQASM 2.0"),
         ({"sweep": THETA}, "sweep: give the sweep as a list of one or two parameters"),
         ({"sweep": "theta"}, "sweep: give the sweep as a list of one or two parameters"),
@@ -366,7 +367,7 @@ def test_describing_and_validating_need_no_qiskit():
         from qbitbridge.algorithms import ParamError, get_algorithm, validate_params
 
         spec = get_algorithm("parameter-sweep")
-        assert spec.describe()["params_schema"]["properties"]["circuit"]["maxLength"] == 100000
+        assert spec.describe()["params_schema"]["properties"]["circuit"]["maxLength"] == 20000
         text = 'OPENQASM 3.0; include "stdgates.inc"; input float theta; qubit q; bit c; ry(theta) q; c = measure q;'
         values = {"circuit": text, "sweep": [{"name": "theta", "start": 0, "stop": 1, "points": 3}], "observe": "1"}
         params = validate_params(spec, values)

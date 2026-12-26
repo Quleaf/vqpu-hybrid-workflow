@@ -171,7 +171,7 @@ The text is checked before it becomes a circuit:
   not even in a comment;
 * every ``input`` parameter is either swept or fixed, and every swept or fixed name is declared;
 * it measures at least one qubit into a classical bit;
-* it has at most 100 000 characters, declares at most 10 000 qubits and classical bits, and comes to
+* it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
   at most 20 000 operations once its gate definitions are expanded and its ``for`` loops unrolled.
   Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
   loops are not supported, and ``pow`` applies to gates of at most 8 qubits.

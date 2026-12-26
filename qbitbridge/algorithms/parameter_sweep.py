@@ -67,7 +67,9 @@ __all__ = [
 
 LIMITS = Limits(max_qubits=20, max_circuits=256, max_iterations=0, max_parallel=8, max_run_seconds=1800)
 
-MAX_CIRCUIT_CHARS = 100_000
+# Characters of circuit text. Reading a text takes about a second and a half per 10 000 characters,
+# and the plan reads it on the driver, before anything is submitted to a worker.
+MAX_CIRCUIT_CHARS = 20_000
 
 # Values of the second swept parameter: each is one curve of the result.
 MAX_SERIES = 8
@@ -79,7 +81,8 @@ MAX_POINTS = 4096
 # What a circuit text may come to, checked on its syntax tree before a circuit is built from it:
 # qubits and classical bits declared; operations once gate definitions are expanded and loops are
 # unrolled; and the qubits of a gate raised to a power, whose matrix is worked out when it is read.
-# A text of MAX_CIRCUIT_CHARS characters that writes every gate out holds about MAX_OPERATIONS of them.
+# A text of MAX_CIRCUIT_CHARS characters that writes every gate out stays well below MAX_OPERATIONS:
+# that bound is there for definitions and loops, which multiply.
 MAX_BITS = 10_000
 MAX_OPERATIONS = 20_000
 MAX_POW_QUBITS = 8
@@ -152,9 +155,9 @@ class ParameterSweepParams(pydantic.BaseModel):
         max_length=MAX_CIRCUIT_CHARS,
         title="Circuit",
         description=(
-            "The circuit as OpenQASM 3 source. It declares each free parameter with a line such as "
-            '"input float theta;" and must measure at least one qubit into a classical bit. The only '
-            'file it may include is "stdgates.inc".'
+            "The circuit as OpenQASM 3 source, of at most 20 000 characters. It declares each free "
+            'parameter with a line such as "input float theta;" and must measure at least one qubit '
+            'into a classical bit. The only file it may include is "stdgates.inc".'
         ),
         examples=[
             (
