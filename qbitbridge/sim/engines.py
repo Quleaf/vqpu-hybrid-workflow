@@ -20,10 +20,10 @@ from .spec import BackendSpec
 __all__ = [
     "ENGINE_IDS",
     "EngineInfo",
-    "EngineUnavailable",
     "EngineRunError",
-    "probe_engines",
+    "EngineUnavailable",
     "make_backend",
+    "probe_engines",
 ]
 
 logger = logging.getLogger(__name__)

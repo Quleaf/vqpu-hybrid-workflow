@@ -27,13 +27,13 @@ from .engines import (
 )
 
 __all__ = [
-    "BackendSpec",
     "ENGINE_IDS",
+    "BackendSpec",
     "EngineInfo",
-    "EngineUnavailable",
     "EngineRunError",
-    "probe_engines",
-    "make_backend",
+    "EngineUnavailable",
     "RunResult",
+    "make_backend",
+    "probe_engines",
     "run_circuits",
 ]
