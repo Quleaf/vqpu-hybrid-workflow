@@ -191,6 +191,11 @@ The circuit runs gate for gate. It is placed on the device and translated into i
 cancelled or merged on the way, so a gate followed by its inverse, or a long row of the same gate, shows
 the noise it collects.
 
+A gate the text defines does what its body says, whatever it is called: Qiskit and the engines know many
+gates by name, ``rzz`` for example, and would otherwise run theirs. Such a gate therefore gets an underscore
+at the end of its name, which the ``circuit`` output shows. ``id`` stays an identity, so it has the noise the
+device has for one.
+
 The text is checked before it becomes a circuit:
 
 * it is OpenQASM 3: a version header, if there is one, says ``OPENQASM 3;``, ``3.0`` or ``3.1``. A

@@ -77,6 +77,12 @@ _TURNS = frozenset({"rx", "ry", "rz", "crx", "cry", "crz", "cu", "u2", "u3", "U"
 _KEEPS_ITS_KIND = frozenset({"rx", "ry", "rz", "p", "phase", "cp", "cphase", "z", "s", "sdg", "t", "tdg"})
 _TAKES_CONTROLS = frozenset({"x", "cx", "CX", "ccx", "p", "phase", "cp", "cphase", "u1", "gphase"})
 
+# The gates of stdgates.inc, and those of the language itself.
+_IN_THE_INCLUDE = frozenset(
+    "p x y z h s sdg t tdg sx rx ry rz cx cy cz cp crx cry crz ch swap ccx cswap cu CX phase cphase id u1 u2 u3".split()
+)
+_IN_THE_LANGUAGE = frozenset({"U", "gphase"})
+
 # Sizes kept apart for one gate definition; beyond that they are merged into one that is at least as large.
 _MAX_KEPT_SIZES = 256
 
@@ -544,6 +550,100 @@ def plain_message(error: BaseException) -> str:
     return text or type(error).__name__
 
 
+@dataclass(frozen=True)
+class _NewNames:
+    """What :func:`_make_gates_unmistakable` called things.
+
+    ``original`` maps every new name to the one in the text, and ``identity`` is the name of the gate that
+    stands in for ``id``, or None when the text does not use it.
+    """
+
+    original: Mapping[str, str]
+    identity: str | None = None
+
+    def undo(self, message: str) -> str:
+        """``message`` with the names the text uses."""
+        return re.sub(r"\w+", lambda word: self.original.get(word[0], word[0]), message)
+
+
+def _make_gates_unmistakable(program: Any) -> _NewNames:
+    """Rewrite the gates of a text, in place, so that the importer and Qiskit cannot take them for something else.
+
+    Three things go wrong without this, all of them without an error:
+
+    * **Order of the angles.** Every published version of qiskit-qasm3-import (0.0.1 to 0.6.0) hands the
+      angles of a call to the parameters of the gate in alphabetical order, not in the order they are
+      declared in: ``gate my(z, a) q`` called as ``my(1, 2)`` gets ``a = 1`` and ``z = 2``. The parameters
+      are therefore given names whose alphabetical order is the declared one, which is right for an importer
+      with this defect and for one without.
+    * **Names of the gates.** Qiskit's transpiler and the engines go by the name of a gate, and so does Qiskit
+      when it puts a control on one. A gate the user calls ``rzz`` would be run as the rzz they know, whatever
+      its body says. Every gate the text defines is given a name that ends in an underscore, which none of
+      theirs does. A gate that ``stdgates.inc`` or the language has already keeps its name, so that the importer
+      refuses the second definition.
+    * **The identity.** The importer makes ``id`` a rotation by nothing, ``u(0, 0, 0)``. That is a gate with noise
+      on it and not a native one everywhere. ``id`` becomes a gate of its own here, for which
+      :func:`_restore_identities` puts Qiskit's identity. An inverse or a power of it is the identity itself.
+
+    No new name can be one the text uses, because it ends in more underscores than any of those.
+    """
+    from openqasm3 import ast
+
+    nodes = list(_walk(program))
+    definitions = [node for node in nodes if isinstance(node, ast.QuantumGateDefinition)]
+    calls = [node for node in nodes if isinstance(node, ast.QuantumGate)]
+    used = [node.name for node in nodes if isinstance(node, ast.Identifier)]
+    mark = "_" * (1 + max((len(name) - len(name.rstrip("_")) for name in used), default=0))
+    includes = any(isinstance(node, ast.Include) for node in nodes)
+    taken = _IN_THE_LANGUAGE | (_IN_THE_INCLUDE if includes else frozenset())
+
+    original: dict[str, str] = {}
+    for definition in definitions:
+        new = {
+            parameter.name: f"_{index:05d}_{parameter.name}{mark}_"
+            for index, parameter in enumerate(definition.arguments)
+        }
+        for node in (*definition.arguments, *_walk(definition.body)):
+            if isinstance(node, ast.Identifier):
+                node.name = new.get(node.name, node.name)
+        original.update({renamed: name for name, renamed in new.items()})
+
+    defined = {definition.name.name for definition in definitions} - taken
+    original.update({name + mark: name for name in defined})
+    for named in (*definitions, *calls):
+        if named.name.name in defined:
+            named.name.name += mark
+
+    identity, found = "id" + mark, False
+    controls = (ast.GateModifierName.ctrl, ast.GateModifierName.negctrl)
+    for call in calls if includes else ():
+        if call.name.name == "id" and not any(modifier.modifier in controls for modifier in call.modifiers):
+            call.name.name, call.modifiers, found = identity, [], True
+    if not found:
+        return _NewNames(original)
+    program.statements.insert(0, ast.QuantumGateDefinition(ast.Identifier(identity), [], [ast.Identifier("q")], []))
+    return _NewNames({**original, identity: "id"}, identity)
+
+
+def _restore_identities(circuit: QuantumCircuit, stand_in: str) -> QuantumCircuit:
+    """Put Qiskit's identity for the gate called ``stand_in``, also in the definitions of gates and in blocks."""
+    from qiskit.circuit import Gate
+    from qiskit.circuit.library import IGate
+
+    for position, instruction in enumerate(circuit.data):
+        operation = instruction.operation
+        if operation.name in (stand_in, f"{stand_in}_dg"):  # the second is what Qiskit calls its inverse
+            operation = IGate()
+        elif getattr(operation, "blocks", ()):
+            operation = operation.replace_blocks([_restore_identities(block, stand_in) for block in operation.blocks])
+        elif type(operation) is Gate and operation.definition is not None:
+            operation.definition = _restore_identities(operation.definition, stand_in)
+        else:
+            continue
+        circuit.data[position] = instruction.replace(operation=operation)
+    return circuit
+
+
 def _register_loose_bits(circuit: QuantumCircuit) -> None:
     """Give classical bits that are in no register one of their own, when the circuit has registers too.
 
@@ -697,10 +797,14 @@ def convert_text(source: str) -> QuantumCircuit:
 
     In this order: :func:`refuse_foreign_includes` and :func:`refuse_other_versions` on the text; the
     text is parsed into a syntax tree; the tree is checked for size (registers, operations, modified
-    gates, angles) before anything is allocated; the tree is converted to a circuit. Each input
+    gates, angles) before anything is allocated; the gates it defines are renamed so that nothing takes
+    them for others (:func:`_make_gates_unmistakable`); the tree is converted to a circuit. Each input
     parameter the text declares, used or not, is a parameter of the circuit. Classical bits declared
     one at a time next to registers are put in a register of their own, so that every engine writes
     one character per classical bit. Loops are written out where one uses its variable in an angle.
+
+    This is the only place where OpenQASM 3 becomes a circuit. Do not call the importer, or
+    ``qiskit.qasm3.loads``, which calls it, anywhere else.
 
     This works in the calling process and takes as long as it takes. For a text from somebody else
     use :mod:`qbitbridge.algorithms.text_reader`, which calls this where it can be stopped.
@@ -719,11 +823,16 @@ def convert_text(source: str) -> QuantumCircuit:
     from qiskit.exceptions import QiskitError
 
     understood = (parser.QASM3ParsingError, qiskit_qasm3_import.ConversionError, QiskitError)
+    names = _NewNames({})
     try:
         # The two halves of qiskit.qasm3.loads, taken apart so that the size can be checked in between.
         program = parser.parse(source)
         check_size(program)
-        circuit = _settle_loops(qiskit_qasm3_import.convert(program))
+        names = _make_gates_unmistakable(program)
+        circuit = qiskit_qasm3_import.convert(program)
+        if names.identity is not None:
+            circuit = _restore_identities(circuit, names.identity)
+        circuit = _settle_loops(circuit)
     except (ParamError, ImportError, MemoryError):
         raise
     except RecursionError:
@@ -731,11 +840,11 @@ def convert_text(source: str) -> QuantumCircuit:
             "the circuit could not be read: its brackets or gate definitions are nested too deeply"
         ) from None
     except understood as error:
-        raise ParamError(f"the circuit is not valid OpenQASM 3: {plain_message(error)}") from None
+        raise ParamError(f"the circuit is not valid OpenQASM 3: {names.undo(plain_message(error))}") from None
     except Exception as error:
         # a text the parser does not cope with; it reports that as an error of its own
         raise ParamError(
-            f"the circuit could not be read as OpenQASM 3 ({type(error).__name__}: {plain_message(error)})"
+            f"the circuit could not be read as OpenQASM 3 ({type(error).__name__}: {names.undo(plain_message(error))})"
         ) from None
     _register_loose_bits(circuit)
     return circuit

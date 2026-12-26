@@ -948,6 +948,33 @@ def sampling_tolerance(expected: float, shots: int) -> float:
     return 5 * math.sqrt(expected * (1 - expected) / shots) + 2 / shots
 
 
+# a gate of the user with two angles, which are not declared in alphabetical order; only the first one shows
+OWN_GATE = (
+    HEADER
+    + "input float theta;\ngate my(z, a) t { ry(z) t; rz(a) t; }\nqubit[1] q;\nbit[1] c;\n"
+    + "my(theta, 0) q[0];\nc[0] = measure q[0];\n"
+)
+HALF_TURNS = {"name": "theta", "start": 0.0, "stop": math.pi, "points": 3}
+
+
+@needs_importer
+@pytest.mark.parametrize("target", [{}, {"basis_gates": ("rz", "ry", "sx", "cx")}])
+def test_a_gate_of_the_user_gets_its_angles_in_the_order_they_are_declared(prefect_harness, target):
+    """What the engine is given, after the text has been read and bound in the process that reads texts."""
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    ctx = FlowContext(backend=BackendSpec(seed=1, **target), shots=100)
+    with fake_engine({"0": 100}) as engine:
+        run_algorithm("parameter-sweep", {"circuit": OWN_GATE, "sweep": [HALF_TURNS], "observe": "1"}, ctx)
+    ran = {circuit.name: circuit for circuit in engine.circuits}  # they may run in any order
+    assert sorted(ran) == ["sweep-0", "sweep-1", "sweep-2"]
+    for index, theta in enumerate((0.0, math.pi / 2, math.pi)):
+        circuit = ran[f"sweep-{index}"]
+        gates = circuit if target else circuit.data[0].operation.definition
+        rotations = [(one.operation.name, float(one.operation.params[0])) for one in gates.data if one.operation.params]
+        assert rotations == [("ry", pytest.approx(theta)), ("rz", 0.0)]
+
+
 @pytest.mark.sim
 def test_ideal_simulation_of_a_rotation_follows_sine_squared_at_every_point(prefect_harness, sim_spec, recorder):
     from qbitbridge.algorithms.runner import run_algorithm
@@ -1006,6 +1033,34 @@ def test_two_parameters_on_a_real_engine_tell_the_two_qubits_apart(prefect_harne
     corner = table["rows"][4][2]
     assert corner == pytest.approx(1.0 if observe == "01" else 0.0, abs=2 / SIM_SHOTS)
     assert ctx.usage["circuits"] == 6
+
+
+@pytest.mark.sim
+def test_a_gate_of_the_user_with_two_angles_on_a_real_engine(prefect_harness, sim_spec):
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=43), shots=400)
+    outputs = run_algorithm("parameter-sweep", {"circuit": OWN_GATE, "sweep": [HALF_TURNS], "observe": "1"}, ctx)
+    (series,) = outputs["curve"]["series"]
+    # with the two angles swapped all three are 0
+    assert series["y"][0] == 0.0 and series["y"][2] == 1.0
+    assert abs(series["y"][1] - 0.5) <= sampling_tolerance(0.5, 400)
+
+
+@pytest.mark.sim
+def test_a_gate_of_the_user_with_the_name_of_another_on_a_real_engine(prefect_harness, sim_spec):
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    # this rzz turns its second qubit over at theta = pi; the one the engines know leaves "00" as it is
+    text = (
+        HEADER
+        + "input float theta;\ngate rzz(t) a, b { rx(t) b; }\nqubit[2] q;\nbit[2] c;\n"
+        + "rzz(theta) q[0], q[1];\nc = measure q;\n"
+    )
+    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=47), shots=400)
+    outputs = run_algorithm("parameter-sweep", {"circuit": text, "sweep": [HALF_TURNS], "observe": "10"}, ctx)
+    (series,) = outputs["curve"]["series"]
+    assert series["y"][0] == 0.0 and series["y"][2] == 1.0
 
 
 @pytest.mark.sim

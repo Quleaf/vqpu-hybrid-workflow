@@ -643,7 +643,7 @@ def test_a_gate_definition_may_call_its_qubit_like_a_wide_register():
     circuit = circuit_text.convert_text(
         HEADER + "qubit[8] q;\nbit[1] c;\ngate g0 q { x q; }\n" + levels + "g7 q[0];\nc[0] = measure q[0];\n"
     )
-    assert dict(circuit.count_ops()) == {"g7": 1, "measure": 1}
+    assert dict(circuit.count_ops()) == {"g7_": 1, "measure": 1}
 
 
 # --- the size of an angle ------------------------------------------------------------------------------
@@ -871,3 +871,257 @@ def test_a_point_where_the_circuit_cannot_be_worked_out_is_named():
     assert len(circuit_text.bind_circuit(circuit, {"theta": 0.5}).parameters) == 0
     with pytest.raises(ParamError, match="the circuit cannot be worked out at theta=0: "):
         circuit_text.bind_circuit(circuit, {"theta": 0.0})
+
+
+# --- the gates a text defines ------------------------------------------------------------------------
+
+
+def played(circuit) -> list[tuple]:
+    """The library gates a circuit comes to, in order: name, angles, qubits. Gates of the text are opened up."""
+    from qiskit.circuit import Gate, ControlledGate
+
+    gates = []
+    for one in circuit.data:
+        operation, on = one.operation, [circuit.find_bit(qubit).index for qubit in one.qubits]
+        if type(operation) in (Gate, ControlledGate):
+            gates += [
+                (name, angles, tuple(on[i] for i in inner)) for name, angles, inner in played(operation.definition)
+            ]
+        elif operation.name not in ("measure", "barrier"):
+            gates.append((operation.name, tuple(round(float(angle), 9) for angle in operation.params), tuple(on)))
+    return gates
+
+
+def defining(gates: str, calls: str, qubits: int = 1, header: str = HEADER) -> str:
+    """A text that defines ``gates``, sweeps theta, and makes ``calls``."""
+    return f"{header}{gates}\ninput float theta;\nqubit[{qubits}] q;\nbit[{qubits}] c;\n{calls}\nc = measure q;\n"
+
+
+def bound_at(text: str, theta: float = 0.7):
+    return circuit_text.bind_circuit(circuit_text.convert_text(text), {"theta": theta})
+
+
+TWO_ANGLES = "gate my(z, a) t { ry(z) t; rz(a) t; }"
+
+
+@needs_importer
+@pytest.mark.parametrize(
+    "gates, calls, expected",
+    [
+        (TWO_ANGLES, "my(theta, 0) q[0];", [("ry", 0.7), ("rz", 0.0)]),
+        (TWO_ANGLES, "my(0.3, theta) q[0];", [("ry", 0.3), ("rz", 0.7)]),
+        (TWO_ANGLES, "my(0.3, 1.1) q[0]; rx(theta) q[0];", [("ry", 0.3), ("rz", 1.1), ("rx", 0.7)]),
+        ("gate my(a, z) t { ry(z) t; rz(a) t; }", "my(0.3, theta) q[0];", [("ry", 0.7), ("rz", 0.3)]),
+        (
+            "gate my(m, z, a) t { rx(m) t; ry(z) t; rz(a) t; }",
+            "my(0.3, theta, 1.9) q[0];",
+            [("rx", 0.3), ("ry", 0.7), ("rz", 1.9)],
+        ),
+        # capitals sort before small letters, and "a10" before "a9"
+        (
+            "gate my(a9, a10, B) t { rx(a9) t; ry(a10) t; rz(B) t; }",
+            "my(0.1, 0.2, theta) q[0];",
+            [("rx", 0.1), ("ry", 0.2), ("rz", 0.7)],
+        ),
+        # one gate in another, which passes its angles on in another order
+        (
+            "gate in_(z, y, x1) t { rx(z) t; rz(y) t; ry(x1) t; }\ngate out(b, a) t { in_(a, b, a / 2) t; rz(b) t; }",
+            "out(theta, 0.4) q[0];",
+            [("rx", 0.4), ("rz", 0.7), ("ry", 0.2), ("rz", 0.7)],
+        ),
+        # an angle of the gate has the name of the swept parameter, or of the other angle's argument
+        (
+            "gate my(theta, a) t { rx(theta) t; rz(a + theta) t; }",
+            "my(0.3, theta) q[0];",
+            [("rx", 0.3), ("rz", 1.0)],
+        ),
+        # an angle nothing uses
+        ("gate my(z, k, a) t { ry(z) t; rz(a) t; }", "my(theta, 5, 0.3) q[0];", [("ry", 0.7), ("rz", 0.3)]),
+        ("gate my(z) t { h t; }", "my(theta) q[0];", [("h",)]),
+        ("gate my(z, a) t { ry(z) t; rz(a - a) t; }", "my(theta, 0.3) q[0];", [("ry", 0.7), ("rz", 0.0)]),
+        # called more than once, also in a loop with the loop variable
+        (
+            TWO_ANGLES,
+            "for uint i in [1:2] { my(theta, i) q[0]; }",
+            [("ry", 0.7), ("rz", 1.0), ("ry", 0.7), ("rz", 2.0)],
+        ),
+    ],
+)
+def test_a_gate_gets_its_angles_in_the_order_they_are_declared(gates, calls, expected):
+    assert played(bound_at(defining(gates, calls))) == [(name, tuple(angles), (0,)) for name, *angles in expected]
+
+
+@needs_importer
+def test_the_order_holds_for_any_number_of_angles():
+    names = [f"{letter}{index}" for index in range(5) for letter in "zAmb"][:17]
+    body = " ".join(f"rx({name}) t;" for name in names)
+    angles = [0.01 * index for index in range(1, 17)]
+    text = defining(f"gate my({', '.join(names)}) t {{ {body} }}", f"my(theta, {', '.join(map(str, angles))}) q[0];")
+    assert [gate[1][0] for gate in played(bound_at(text))] == pytest.approx([0.7, *angles])
+
+
+@needs_importer
+@pytest.mark.parametrize("modifier", ["ctrl @", "negctrl @", "inv @", "pow(2) @"])
+def test_a_modified_gate_gets_its_angles_in_the_order_they_are_declared(modifier):
+    """The matrices of circuits on one and two qubits are compared: that takes no simulation."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    qubits = 2 if "ctrl" in modifier else 1
+    text = defining(TWO_ANGLES, f"{modifier} my(0.3, 1.1) {on(qubits)};\nrx(theta) q[0];", qubits)
+    expected = QuantumCircuit(qubits)
+    if modifier == "inv @":
+        expected.rz(-1.1, 0)
+        expected.ry(-0.3, 0)
+    elif modifier == "pow(2) @":
+        for _ in range(2):
+            expected.ry(0.3, 0)
+            expected.rz(1.1, 0)
+    else:
+        state = 0 if modifier == "negctrl @" else 1
+        for gate in (expected.cry, expected.crz):
+            gate({expected.cry: 0.3, expected.crz: 1.1}[gate], 0, 1, ctrl_state=state)
+    expected.rx(0.7, 0)
+    circuit = bound_at(text)
+    circuit.remove_final_measurements()
+    assert Operator(circuit).equiv(Operator(expected))
+
+
+@needs_importer
+def test_a_call_with_the_wrong_number_of_angles_is_refused():
+    for call in ("my(theta)", "my(theta, 1, 2)", "my", "id(theta)"):
+        with pytest.raises(ParamError, match="the circuit is not valid OpenQASM 3"):
+            circuit_text.convert_text(defining(TWO_ANGLES, f"{call} q[0];"))
+    with pytest.raises(ParamError, match="the circuit is not valid OpenQASM 3"):
+        circuit_text.convert_text(defining("gate my(a, a) t { ry(a) t; }", "my(theta, 1) q[0];"))
+
+
+NOT_IN_THE_INCLUDE = [
+    "rzz",
+    "rxx",
+    "ryy",
+    "rzx",
+    "iswap",
+    "ecr",
+    "dcx",
+    "csx",
+    "cs",
+    "u",
+    "r",
+    "sxdg",
+    "unitary",
+    "ccz",
+]
+
+
+@needs_importer
+@pytest.mark.parametrize("name", [*NOT_IN_THE_INCLUDE, "my", "save_state", "mcx", "XGate", "pauli"])
+def test_the_body_a_user_writes_is_what_runs_whatever_the_gate_is_called(name):
+    """Qiskit and the engines go by the name of a gate: they know an rzz, and it is not this one."""
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+    from qiskit.circuit.library import get_standard_gate_name_mapping
+
+    from qbitbridge.sim import BackendSpec
+    from qbitbridge.sim.run import _to_target
+
+    expected = QuantumCircuit(2)
+    expected.h(0)
+    expected.cx(0, 1)
+    expected.rx(0.7, 1)
+    expected.h(0)
+    text = defining(f"gate {name}(t) a, b {{ cx a, b; rx(t) b; h a; }}", f"h q[0];\n{name}(theta) q[0], q[1];", 2)
+    circuit = bound_at(text)
+    assert name not in circuit.count_ops()
+    circuit.remove_final_measurements()
+    shown = circuit_text.bind_circuit(circuit_text.convert_text(circuit_value(circuit)["qasm3"]), {})
+    plain = ("cx", "rz", "sx", "x")
+    for basis in (plain, (*plain, name)) if name in get_standard_gate_name_mapping() else (plain,):
+        for ran in (_to_target(BackendSpec(basis_gates=basis), one) for one in (circuit, shown)):
+            assert set(ran.count_ops()) <= set(basis)
+            assert Operator(ran).equiv(Operator(expected))
+
+
+@needs_importer
+def test_a_gate_of_the_library_can_be_defined_where_the_library_is_not_included():
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    own_x = "gate x a { U(0.5, 0, 0) a; }\ngate s a { x a; }"
+    text = defining(own_x, "x q[0]; ctrl @ x q[0], q[1]; inv @ s q[1]; U(theta, 0, 0) q[0];", 2, "OPENQASM 3.0;\n")
+    expected = QuantumCircuit(2)
+    expected.u(0.5, 0, 0, 0)
+    expected.cu(0.5, 0, 0, 0, 0, 1)  # Qiskit puts a control on a gate called x by making it a cx, whatever its body
+    expected.u(-0.5, 0, 0, 1)
+    expected.u(0.7, 0, 0, 0)
+    circuit = bound_at(text)
+    circuit.remove_final_measurements()
+    assert Operator(circuit).equiv(Operator(expected))
+
+
+@needs_importer
+@pytest.mark.parametrize("name", ["x", "id", "U"])
+def test_a_gate_that_exists_already_cannot_be_defined_again(name):
+    with pytest.raises(ParamError, match=f"'{name}'|{name}"):
+        circuit_text.convert_text(defining(f"gate {name} a {{ h a; }}", "rx(theta) q[0];"))
+    with pytest.raises(ParamError):
+        circuit_text.convert_text(
+            f'OPENQASM 3.0;\ngate {name} a {{ U(1, 0, 0) a; }}\ninclude "stdgates.inc";\nqubit q;\nh q;\n'
+        )
+
+
+@needs_importer
+def test_names_that_end_in_underscores_stay_apart():
+    gates = "gate g a { x a; }\ngate g_ a { h a; }\ngate g__ a { g a; g_ a; }"
+    text = defining(gates, "g q[0]; g_ q[0]; g__ q[0]; rx(theta) q[0]; bit g___; g___ = measure q[0];")
+    assert [gate[0] for gate in played(bound_at(text))] == ["x", "h", "x", "h", "rx"]
+
+
+@needs_importer
+def test_a_message_names_a_gate_as_the_text_does():
+    with pytest.raises(ParamError) as caught:
+        circuit_text.convert_text(defining("gate my a { x a; }\ngate my a { h a; }", "my q[0];"))
+    assert "'my'" in str(caught.value) and "my_" not in str(caught.value)
+    with pytest.raises(ParamError) as caught:
+        circuit_text.convert_text(defining("gate my(b, a) t { rx(b) t; a t; }", "my(1, 2) q[0];"))
+    assert "'a'" in str(caught.value) and "_a" not in str(caught.value) and "a_" not in str(caught.value)
+
+
+@needs_importer
+@pytest.mark.parametrize(
+    "gates, calls, expected",
+    [
+        ("", "id q[0]; rx(theta) q[0];", ["id", "rx"]),
+        ("", "id q; id q[0]; rx(theta) q[0];", ["id", "id", "rx"]),
+        ("", "inv @ id q[0]; pow(3) @ id q[0]; rx(theta) q[0];", ["id", "id", "rx"]),
+        ("", "for uint i in [1:3] { id q[0]; rx(i * theta) q[0]; }", ["id", "rx"] * 3),
+        ("gate g a { id a; h a; }\ngate f a { g a; id a; }", "f q[0]; rx(theta) q[0];", ["id", "h", "id", "rx"]),
+        ("gate g a { id a; h a; }", "inv @ g q[0]; rx(theta) q[0];", ["h", "id", "rx"]),
+        # what is written as a rotation stays one
+        ("", "U(0, 0, 0) q[0]; id q[0]; rx(theta) q[0];", ["u", "id", "rx"]),
+        ("gate id_ a { x a; }", "id_ q[0]; id q[0]; rx(theta) q[0];", ["x", "id", "rx"]),
+    ],
+)
+def test_an_identity_stays_an_identity(gates, calls, expected):
+    """As a rotation by nothing it would be a gate with noise on it, and one that some devices do not have."""
+    circuit = bound_at(defining(gates, calls))
+    assert [gate[0] for gate in played(circuit)] == expected
+    assert pickle.loads(pickle.dumps(circuit)) == circuit
+
+
+@needs_importer
+def test_an_identity_in_a_block_and_under_a_control():
+    text = defining("gate g a { id a; h a; }", "if (c[0]) { id q[0]; } ctrl @ g q[0], q[1]; rx(theta) q[0];", 2)
+    circuit = bound_at(text)
+    block = next(one.operation for one in circuit.data if one.operation.name == "if_else").blocks[0]
+    assert [one.operation.name for one in block.data] == ["id"]
+    assert "id" in circuit_value(circuit)["qasm3"]
+
+
+@needs_importer
+def test_an_identity_reaches_a_device_that_has_one():
+    from qbitbridge.sim import BackendSpec
+    from qbitbridge.sim.run import _to_target
+
+    circuit = bound_at(defining("gate g a { id a; id a; }", "id q[0]; g q[0]; rx(theta) q[0];"))
+    assert _to_target(BackendSpec(basis_gates=("id", "rz", "sx", "cx")), circuit).count_ops()["id"] == 3
