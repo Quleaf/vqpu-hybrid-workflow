@@ -309,8 +309,9 @@ Variational templates
 
 ``qaoa-maxcut`` and ``vqe-h2`` repeat a loop: run circuits, work out a number from the counts, let a
 classical optimiser choose the next parameters. A run of either reports one step per optimiser
-iteration, whose detail carries the iteration number and the value that was measured (``objective``),
-and publishes its curve again after every iteration, so the progress can be watched while it runs.
+iteration, whose detail carries the iteration number and the value that was measured (``objective``).
+The curve is published again after every iteration, or, in a scan of ``vqe-h2``, the curve and the
+table after every bond length, so the progress can be watched while a run is under way.
 
 * **Optimisers.** ``"cobyla"`` (SciPy's COBYLA) measures one point per iteration and may stop before
   ``max_iterations`` once its steps have become small. ``"spsa"`` measures two points per iteration,
