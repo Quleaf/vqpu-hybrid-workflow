@@ -11,6 +11,7 @@ shape before returning it.
 from __future__ import annotations
 
 import uuid
+import logging
 from typing import Any
 from dataclasses import field, dataclass
 
@@ -31,6 +32,8 @@ from .context import FlowContext
 from .registry import get_algorithm
 
 __all__ = ["run_algorithm"]
+
+logger = logging.getLogger("qbitbridge.algorithms")
 
 
 @dataclass
@@ -103,6 +106,11 @@ def run_algorithm(
     The flow blocks the calling thread until the run ends; call it from a worker thread when the
     caller has an event loop to keep alive.
 
+    A run that has come to its end is not lost with Prefect: if the API cannot be reached to record the
+    last state of the flow run, a warning is logged, and the outputs are returned, or the template's error
+    raised, all the same. The flow run then stays in the state Prefect last heard of. This comes after
+    Prefect has given up trying, which takes some minutes unless ``PREFECT_CLIENT_MAX_RETRIES`` is lowered.
+
     Args:
         algorithm_id: the template's id.
         params: the template's parameters, as plain JSON data.
@@ -149,6 +157,17 @@ def run_algorithm(
             ctx.backend.device,
             ctx.shots,
             return_state=True,
+        )
+    except Exception as error:
+        if not run.outcome:
+            raise
+        # The template is through, so everything has been computed. What failed is Prefect's record of it.
+        logger.warning(
+            "the end of the flow run %s of %r could not be recorded (%s: %s); its outcome is kept",
+            ctx.flow_run_id,
+            spec.id,
+            type(error).__name__,
+            error,
         )
     finally:
         del _RUNS[token]

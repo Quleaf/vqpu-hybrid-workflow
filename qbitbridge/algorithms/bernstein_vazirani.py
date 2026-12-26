@@ -19,7 +19,7 @@ from collections.abc import Mapping
 import pydantic
 
 from .base import Limits, RunPlan, OutputSpec, ParamError, AlgorithmSpec
-from .outputs import counts_value, scalar_value, circuit_value
+from .outputs import LOGICAL_CIRCUIT, counts_value, scalar_value, circuit_value
 from .registry import register
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -120,6 +120,7 @@ def run(params: BernsteinVaziraniParams, ctx: FlowContext) -> dict[str, Any]:
 
     with ctx.step("build", "Build the oracle circuit", num_qubits=len(secret) + 1) as step:
         circuit = build_circuit(secret)
+        ctx.check_circuit(circuit)
         step.update(depth=int(circuit.depth()))
 
     with ctx.step("run", "Run the circuit", kind="circuits"):
@@ -140,12 +141,12 @@ def run(params: BernsteinVaziraniParams, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="bernstein-vazirani",
-        version="1.0.0",
+        version="1.0.1",
         title="Bernstein-Vazirani",
         summary=(
             "Recovers a hidden bitstring with a single query to an oracle that computes its dot product "
             "with the input. A classical algorithm needs one query per bit; the quantum circuit reads the "
-            "whole string at once, so an ideal run measures the secret with certainty."
+            "whole string at once, so a run without noise measures the secret with certainty."
         ),
         category="oracle",
         params_model=BernsteinVaziraniParams,
@@ -158,7 +159,7 @@ SPEC = register(
                 "scalar",
                 "The fraction of shots that measured exactly the secret.",
             ),
-            OutputSpec("circuit", "Circuit", "circuit", "The circuit that was run, as OpenQASM 3."),
+            OutputSpec("circuit", "Circuit", "circuit", f"The circuit as OpenQASM 3. {LOGICAL_CIRCUIT}"),
         ),
         limits=LIMITS,
         run=run,

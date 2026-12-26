@@ -5,16 +5,26 @@ processes), so the stand-in engine is what its worker runs and nothing is simula
 marked ``sim`` start a one-worker local cluster and run real circuits; they belong on a cluster.
 """
 
+import os
+import sys
 import time
 import pickle
+import signal
+import functools
 import threading
 import dataclasses
 
 import pytest
 
 from qbitbridge.sim import RunResult, BackendSpec, EngineRunError
+from qbitbridge.algorithms import batches
 from qbitbridge.sim.testing import fake_engine
-from qbitbridge.algorithms.base import Limits, RunCancelled, validate_output
+from qbitbridge.algorithms.base import (
+    Limits,
+    RunCancelled,
+    LimitExceeded,
+    validate_output,
+)
 from qbitbridge.algorithms.context import FlowContext
 from qbitbridge.algorithms.registry import get_algorithm
 
@@ -48,8 +58,14 @@ def circuits(how_many: int) -> list[QuantumCircuit]:
     return made
 
 
-def limits(max_parallel: int) -> Limits:
-    return Limits(max_qubits=8, max_circuits=100, max_iterations=0, max_parallel=max_parallel, max_run_seconds=600)
+def limits(max_parallel: int, max_run_seconds: int = 600) -> Limits:
+    return Limits(
+        max_qubits=8,
+        max_circuits=100,
+        max_iterations=0,
+        max_parallel=max_parallel,
+        max_run_seconds=max_run_seconds,
+    )
 
 
 # A Dask task runner pickles the flow and sends it along with every task, so the flow function has to
@@ -90,10 +106,10 @@ class SubmissionLog:
         def submitter():
             submit = real_submitter()
 
-            def logged(spec, batch, shots):
+            def logged(spec, batch, shots, **report):
                 if self.cancel_returned.is_set():
                     self.after_cancel.extend(circuit.name for circuit in batch)
-                future = submit(spec, batch, shots)
+                future = submit(spec, batch, shots, **report)
                 self.names.extend(circuit.name for circuit in batch)
                 if len(self.names) in self.out:
                     self.out[len(self.names)].set()
@@ -102,6 +118,16 @@ class SubmissionLog:
             return logged
 
         ctx._submitter = submitter
+
+
+def left_by(seconds: float, condition) -> bool:
+    """True as soon as ``condition()`` holds, False if it does not within ``seconds``."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 # --- what travels to a worker must pickle -------------------------------------------------------------
@@ -190,7 +216,7 @@ def test_dask_engine_error_keeps_its_type_and_fields(prefect_harness):
             run_in_flow(lambda: ctx.execute(circuits(2)), in_process_dask_runner())
     assert (caught.value.code, caught.value.family) == ("E_RESOURCE_MEMORY", "resource")
     assert caught.value.reason == "not enough memory for 40 qubits" and caught.value.hint == "use fewer qubits"
-    assert ctx.in_flight_keys() == []
+    assert left_by(10, lambda: ctx.in_flight_keys() == [])
 
 
 @pytest.mark.parametrize("how", ["cancel_in_flight", "is_cancelled"])
@@ -256,7 +282,106 @@ def test_dask_cancelled_run_raises_promptly_and_submits_nothing_more(prefect_har
     reached = [circuit.name for circuit in engine.circuits]
     assert 1 <= len(reached) <= 4 and set(reached) <= {"c0", "c1", "c2", "c3"}
     assert ctx.usage["circuits"] == 0
-    assert ctx.in_flight_keys() == []
+    assert left_by(10, lambda: ctx.in_flight_keys() == [])  # the batch was released, and its cluster is gone
+
+
+def test_dask_waiting_for_a_worker_does_not_use_up_the_time_budget(prefect_harness):
+    """The cluster has no worker until twice the run's whole time budget has passed."""
+    distributed = pytest.importorskip("distributed")
+    from prefect_dask import DaskTaskRunner
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_parallel=2, max_run_seconds=2), ())
+    with distributed.LocalCluster(
+        n_workers=0, threads_per_worker=1, processes=False, dashboard_address=":0"
+    ) as cluster:
+
+        def body():
+            threading.Timer(4.0, cluster.scale, args=(1,)).start()
+            started = time.monotonic()
+            counts = ctx.execute(circuits(2))
+            return counts, time.monotonic() - started
+
+        with fake_engine({"0": 10}):
+            counts, waited = run_in_flow(body, DaskTaskRunner(address=cluster.scheduler_address))
+    assert counts == [{"0": 10}] * 2
+    assert waited > 3.5  # it really did wait for longer than the budget
+
+
+def test_dask_time_budget_ends_a_batch_that_is_still_computing(prefect_harness):
+    """The worker says when it starts, so the budget can end while the first batch is still out."""
+    release = threading.Event()
+    gave_up_after: list[float] = []
+
+    def held(circuit, shots, seed):
+        release.wait(timeout=60)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_parallel=2, max_run_seconds=1), ())
+
+    def body():
+        started = time.monotonic()
+        try:
+            return ctx.execute(circuits(4))
+        finally:
+            gave_up_after.append(time.monotonic() - started)
+            release.set()
+
+    with fake_engine(held), pytest.raises(LimitExceeded, match="time budget of 1 s"):
+        run_in_flow(body, in_process_dask_runner())
+    assert 1 <= gave_up_after[0] < 30
+    assert ctx.usage["circuits"] == 0
+    assert left_by(10, lambda: ctx.in_flight_keys() == [])
+
+
+@pytest.mark.parametrize("how", ["its time is spent", "is_cancelled", "cancel_in_flight"])
+def test_dask_a_computing_batch_is_listed_until_it_ends_also_after_the_flow(prefect_harness, monkeypatch, how):
+    """The cluster outlives the flow, as one that somebody else owns does, and so does the batch on its worker."""
+    distributed = pytest.importorskip("distributed")
+    from prefect_dask import DaskTaskRunner
+
+    monkeypatch.setattr(batches, "LATE_START_SECONDS", 0.5)
+    monkeypatch.setattr(batches, "LOOK_SECONDS", 0.1)
+    computing, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+
+    def held(circuit, shots, seed):
+        computing.set()
+        release.wait(timeout=60)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=cancelled.is_set)
+    ctx._bind(limits(max_parallel=3, max_run_seconds=1 if how == "its time is spent" else 600), ())
+    log = SubmissionLog(ctx, announce=(3,))
+
+    def cancel():
+        if computing.wait(timeout=60) and log.out[3].wait(timeout=60):
+            cancelled.set() if how == "is_cancelled" else ctx.cancel_in_flight()
+
+    if how != "its time is spent":
+        threading.Thread(target=cancel, daemon=True).start()
+    with (
+        distributed.LocalCluster(n_workers=1, threads_per_worker=1, processes=False, dashboard_address=":0") as cluster,
+        fake_engine(held),
+    ):
+        scheduler = cluster.scheduler
+        try:
+            with pytest.raises(LimitExceeded if how == "its time is spent" else RunCancelled):
+                run_in_flow(lambda: ctx.execute(circuits(5)), DaskTaskRunner(address=cluster.scheduler_address))
+            assert left_by(5, lambda: not any("Prefect" in client for client in scheduler.clients))
+            (worker,) = cluster.workers.values()
+            for _ in range(10):  # long enough for a few looks at the batches
+                (key,) = ctx.in_flight_keys()
+                assert key in worker.active_keys
+                if how != "cancel_in_flight":  # the owner can ask the scheduler where the batch computes
+                    assert scheduler.tasks[key].processing_on.address == worker.address
+                time.sleep(0.1)
+        finally:
+            release.set()
+        assert left_by(5, lambda: ctx.in_flight_keys() == [])
+        # nothing stays behind: no connection, and no result on the cluster
+        assert left_by(5, lambda: not any("leftovers" in client for client in scheduler.clients))
+        assert left_by(5, lambda: not scheduler.tasks)
 
 
 def test_dask_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):
@@ -270,6 +395,71 @@ def test_dask_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):
         validate_output(output, outputs[output.key])
     assert outputs["recovered"]["value"] == "1011"
     assert [step[3] for step in recorder.steps] == ["completed"] * 3
+
+
+# --- a worker process that computes something else than circuits --------------------------------------
+
+
+def wait_for_a_file(circuit, shots, directory):
+    """A ``prepare`` hook. On a worker it takes until the test creates a file, and no engine is ever reached."""
+    from distributed import get_worker
+
+    try:
+        get_worker()
+    except ValueError:  # the driver, which asks whether the circuit fits
+        return circuit, None
+    (directory / f"started-{time.monotonic_ns()}").write_text(str(os.getpid()))
+    deadline = time.monotonic() + 120
+    while not (directory / "release").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    raise RuntimeError("that was all")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("stopped", [False, True], ids=["ends by itself", "worker stopped by the owner"])
+def test_a_batch_on_a_worker_process_is_listed_until_it_ends_after_the_budget(prefect_harness, tmp_path, stopped):
+    distributed = pytest.importorskip("distributed")
+    cloudpickle = pytest.importorskip("cloudpickle")
+    from prefect_dask import DaskTaskRunner
+
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    spec = get_algorithm("bernstein-vazirani")
+    hook = functools.partial(wait_for_a_file, directory=tmp_path)
+    ctx = FlowContext(BackendSpec(prepare=hook), shots=10, limits=dataclasses.replace(spec.limits, max_run_seconds=1))
+    cloudpickle.register_pickle_by_value(sys.modules[__name__])  # the worker cannot import this file
+    try:
+        with distributed.LocalCluster(n_workers=1, threads_per_worker=1, dashboard_address=None) as cluster:
+            scheduler = cluster.scheduler
+            with pytest.raises(LimitExceeded, match="time budget of 1 s"):
+                run_algorithm(
+                    "bernstein-vazirani",
+                    {"secret": "1011"},
+                    ctx,
+                    task_runner=DaskTaskRunner(address=cluster.scheduler_address),
+                )
+            time.sleep(3)
+            (key,) = ctx.in_flight_keys()
+            holder = scheduler.tasks[key].processing_on
+            (started,) = tmp_path.iterdir()
+            assert holder.address in scheduler.workers
+            if stopped:
+                # as described in FlowContext.cancel_in_flight: ask who holds the keys, cancel, stop the workers
+                ctx.cancel_in_flight()
+                time.sleep(1)
+                assert ctx.in_flight_keys() == [key]
+                os.kill(int(started.read_text()), signal.SIGKILL)
+                assert left_by(20, lambda: ctx.in_flight_keys() == [])
+                assert left_by(60, lambda: scheduler.workers)  # its nanny starts another one
+                time.sleep(2)
+                assert list(tmp_path.iterdir()) == [started]  # which is not given the batch
+            else:
+                (tmp_path / "release").touch()
+                assert left_by(20, lambda: ctx.in_flight_keys() == [])
+            assert left_by(20, lambda: not any("leftovers" in client for client in scheduler.clients))
+            assert left_by(20, lambda: not scheduler.tasks)
+    finally:
+        cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
 
 
 # --- a real engine on a one-worker local cluster (cluster only) ---------------------------------------
@@ -358,4 +548,4 @@ def test_cancelling_a_run_on_a_dask_worker_process(prefect_harness, sim_spec, re
     assert len(log.names) == 8
     assert ctx.usage["circuits"] == 1
     assert reporter.steps[-1] == (2, "run", "circuits", "cancelled")
-    assert ctx.in_flight_keys() == []
+    assert left_by(30, lambda: ctx.in_flight_keys() == [])

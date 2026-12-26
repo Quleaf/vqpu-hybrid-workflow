@@ -38,6 +38,7 @@ from .base import (
     describe_validation_error,
 )
 from .outputs import (
+    LOGICAL_CIRCUIT,
     text_value,
     table_value,
     counts_value,
@@ -76,6 +77,7 @@ __all__ = [
     "maximum_cut",
     "optimise",
     "plan",
+    "random_guess_ratio",
     "run",
 ]
 
@@ -312,6 +314,15 @@ def maximum_cut(num_nodes: int, edges: Sequence[Edge]) -> tuple[int, str]:
     return int(cuts[best]), format(best, f"0{num_nodes}b")
 
 
+def random_guess_ratio(num_edges: int, maximum: int) -> float:
+    """The approximation ratio of picking every node's side by the toss of a coin.
+
+    An edge is cut when its two nodes land on different sides, which happens half of the time, so
+    half of the edges are cut on average.
+    """
+    return num_edges / 2 / maximum
+
+
 # --- the angles and the circuit --------------------------------------------------------------
 
 
@@ -479,7 +490,7 @@ def _split(point: Sequence[float] | np.ndarray, layers: int) -> Angles:
 
 
 def run(params: QaoaMaxcutParams, ctx: FlowContext) -> dict[str, Any]:
-    """Optimise the angles one iteration per step, then sample the circuit at the final angles."""
+    """Check that the circuits fit, optimise the angles one iteration per step, then sample at the final angles."""
     num_nodes = params.graph.nodes
 
     with ctx.step("build", "Build the graph", nodes=num_nodes, layers=params.layers) as step:
@@ -489,6 +500,12 @@ def run(params: QaoaMaxcutParams, ctx: FlowContext) -> dict[str, Any]:
         if maximum is not None:
             step.update(maximum_cut=maximum)
 
+    shots = final_shots(ctx.shots)
+    with ctx.step("check", "Check that the circuits fit the back end", shots=shots) as step:
+        # Every circuit of the run has the same gates, at other angles, and the last one the most shots.
+        circuit = build_circuit(num_nodes, edges, *initial_angles(params.layers))
+        step.update(num_qubits=ctx.check_circuit(circuit, shots))
+
     def evaluate(points: list[Angles]) -> list[float]:
         circuits = [build_circuit(num_nodes, edges, gammas, betas) for gammas, betas in points]
         return [expected_cut(counts, edges) for counts in ctx.execute(circuits)]
@@ -496,7 +513,6 @@ def run(params: QaoaMaxcutParams, ctx: FlowContext) -> dict[str, Any]:
     result, curve = optimise(params, ctx, evaluate, len(edges), maximum)
     gammas, betas = _split(result.x, params.layers)
 
-    shots = final_shots(ctx.shots)
     with ctx.step("sample", "Sample the circuit at the final angles", kind="circuits", shots=shots):
         circuit = build_circuit(num_nodes, edges, gammas, betas)
         (counts,) = ctx.execute([circuit], shots=shots)
@@ -519,8 +535,9 @@ def run(params: QaoaMaxcutParams, ctx: FlowContext) -> dict[str, Any]:
         "cut_value": scalar_value(analysis["cut_value"], "edges"),
     }
     if maximum is not None:
-        # without the maximum there is nothing to divide by, and the output is left out
+        # without the maximum there is nothing to divide by, and these two are left out
         outputs["approximation_ratio"] = scalar_value(analysis["expected_cut"] / maximum)
+        outputs["random_guess_ratio"] = scalar_value(random_guess_ratio(len(edges), maximum))
     outputs["counts"] = counts_value(counts, analysis["shots"])
     outputs["angles"] = table_value(
         ["layer", "gamma", "beta"],
@@ -533,14 +550,15 @@ def run(params: QaoaMaxcutParams, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="qaoa-maxcut",
-        version="1.0.0",
+        version="1.1.0",
         title="QAOA for Max-Cut",
         summary=(
             "Looks for a way to split the nodes of a graph into two sides so that as many edges as possible "
             "cross between them. A layered circuit with one qubit per node is tuned by a classical optimiser, "
             "one iteration at a time, to raise the average number of cut edges; the circuit at the final "
-            "angles is then sampled and the best cut it produced is reported, next to the true maximum for "
-            "graphs small enough to check every split."
+            "angles is then sampled with four times the shots, and the best cut it produced is reported. For graphs "
+            "small enough to check every split, the average cut is compared with the true maximum and with what "
+            "random guessing gives."
         ),
         category="variational",
         params_model=QaoaMaxcutParams,
@@ -550,36 +568,61 @@ SPEC = register(
                 "Expected cut against iterations",
                 "series",
                 'The average number of cut edges at each optimiser iteration ("expected cut"), and the largest '
-                'cut the graph has ("maximum cut") when the graph is small enough to find it by trying every split.',
+                'cut the graph has ("maximum cut") when the graph is small enough to find it by trying every split. '
+                'With the "spsa" optimiser a value is the mean of the two points it measured to either side of its '
+                "current angles, not a measurement at those angles.",
             ),
             OutputSpec(
                 "best_cut",
                 "Best cut found",
                 "text",
                 "The most frequently measured bitstring among those that cut the most edges in the final "
-                "sample, with the number of edges it cuts. The rightmost character is node 0.",
+                "sample, which has four times the shots of an iteration (at most 1 000 000), with the number of "
+                "edges it cuts. The rightmost character is node 0. On a small graph that many random guesses "
+                "contain a maximum cut as well, so a good best cut does not show that the optimisation worked: "
+                "compare the approximation ratio with that of random guessing.",
             ),
             OutputSpec(
                 "cut_value",
                 "Best cut value",
                 "scalar",
-                "The largest number of cut edges of any bitstring in the final sample.",
+                "The largest number of cut edges of any single bitstring in the final sample. Random guessing "
+                "finds the same on a small graph (see the best cut).",
             ),
             OutputSpec(
                 "approximation_ratio",
                 "Approximation ratio",
                 "scalar",
-                "The average number of cut edges in the final sample divided by the maximum cut. Left out "
+                "The average number of cut edges in the final sample divided by the maximum cut. It shows an "
+                "effect of the circuit only as far as it is above the ratio of random guessing. Left out "
                 "when the graph is too large for the maximum cut to be found by trying every split.",
+            ),
+            OutputSpec(
+                "random_guess_ratio",
+                "Approximation ratio of random guessing",
+                "scalar",
+                "The approximation ratio when every node's side is picked by the toss of a coin: half of the "
+                "edges are cut on average, whatever the graph. Worked out, not measured. Left out together with "
+                "the approximation ratio.",
             ),
             OutputSpec(
                 "counts",
                 "Measured bitstrings",
                 "counts",
-                "How often each bitstring was measured in the final sample.",
+                "How often each bitstring was measured in the final sample, which has four times the shots of an "
+                "iteration (at most 1 000 000).",
             ),
-            OutputSpec("angles", "Final angles", "table", "The gamma and beta of every layer, in radians."),
-            OutputSpec("circuit", "Circuit", "circuit", "The circuit at the final angles, as OpenQASM 3."),
+            OutputSpec(
+                "angles",
+                "Final angles",
+                "table",
+                "The gamma and beta of every layer, in radians, at which the final sample was taken. With the "
+                '"cobyla" optimiser these are the ones with the best measured value of all iterations, not those of '
+                'the last; with "spsa" they are the ones it reached after its last step.',
+            ),
+            OutputSpec(
+                "circuit", "Circuit", "circuit", f"The circuit at the final angles, as OpenQASM 3. {LOGICAL_CIRCUIT}"
+            ),
         ),
         limits=LIMITS,
         run=run,

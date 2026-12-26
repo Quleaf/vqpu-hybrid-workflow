@@ -12,6 +12,32 @@ things from it:
 Steps are reported from the flow body, on the driver. A worker task never
 touches the reporter, so a reporter can be any ordinary object.
 
+The time budget
+---------------
+
+``Limits.max_run_seconds`` is wall time counted from the moment the first circuit
+of the run starts to compute. The time a run waits for its first worker does not
+count; whatever comes after that moment does, a later wait included. The budget
+bounds the circuits: it is looked at before a batch is submitted and while one is
+computing, and never once the last circuit has returned, so a result that exists
+is not thrown away for being late.
+
+How the start is learned depends on the task runner:
+
+* Outside a flow the batch starts in this very thread.
+* Prefect's own runners hold a ``concurrent.futures.Future``, which says that it
+  is running. It is asked whenever the wait for a batch is interrupted, a few
+  times per second.
+* Under Dask a future looks the same whether its task is queued or computing, so
+  the worker says it: the circuit task writes an event to Dask's event log as it
+  starts, and the scheduler passes it on to this process (see
+  :mod:`qbitbridge.algorithms.batches`).
+* Every batch also reports with its result how long it was at work, which gives
+  the start in hindsight, should a task runner offer none of the above.
+
+All of them are put on this process's own clock, so the clocks of two hosts are
+never compared.
+
 Prefect is imported only inside :meth:`FlowContext.execute`, and only to find
 out whether a flow is running.
 """
@@ -20,6 +46,7 @@ from __future__ import annotations
 
 import time
 import logging
+import weakref
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from contextlib import contextmanager
@@ -37,6 +64,7 @@ from .base import (
     LimitExceeded,
     validate_output,
 )
+from .batches import TOPIC, Batch, Leftovers, hear
 
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
@@ -146,6 +174,15 @@ class _Finished:
         return self._result
 
 
+# What a run reports about each circuit it ran. Circuits of one run can differ in these, and all that
+# occurred is reported, joined by "+".
+_SAID_PER_CIRCUIT = ("device", "precision", "method", "sampling_mode")
+
+# Metadata of a batch that is not passed on in ``engine_info``: a host name is not for a result file,
+# and the time at work is only there for the time budget.
+_NOT_PASSED_ON = ("hostname", "task_seconds")
+
+
 def _run_inline(spec: BackendSpec, circuits: list, shots: int) -> _Finished:
     from qbitbridge import sim
 
@@ -171,9 +208,16 @@ class FlowContext:
         is_cancelled: returns True once the run should stop.
         limits: the limits in effect; None means the template's own.
         usage: ``{"circuits": int, "shots": int, "engine_seconds": float}``, kept up to date by :meth:`execute`.
-        engine_info: what the engine, and the process it ran in, said the last time :meth:`execute`
-            ran something: ``{"id", "version", "device", "precision", "qiskit_version",
-            "batch_job_id", ...}``. Empty until then.
+            ``engine_seconds`` is the time of all engine calls added up, the start-up of the engine in
+            each of them included. Batches that ran side by side each count in full, so it can be more
+            than the time the run took, and it is not a measure of how fast an engine simulates.
+        engine_info: what the engine, and the process it ran in, said about the circuits
+            :meth:`execute` has run: ``{"id", "version", "device", "precision", "method",
+            "reported_by_engine", "qiskit_version", "batch_job_id", ...}``. ``device``,
+            ``precision``, ``method`` and ``sampling_mode`` cover every circuit of the run so far,
+            joined by ``+`` where circuits ran differently; ``reported_by_engine`` is False as soon
+            as one of them is what was asked for and not what the engine said. The rest is from the
+            latest batch. Empty until something has run.
         flow_run_id: the id of the Prefect flow run that executes this run, as a string. None until
             ``run_algorithm`` has started the flow; it is set before the template's first step, so
             a reporter can read it as soon as it is called.
@@ -192,9 +236,15 @@ class FlowContext:
     _open_steps: list = field(default_factory=list, init=False, repr=False)
     _run_limits: Limits | None = field(default=None, init=False, repr=False)
     _output_specs: dict | None = field(default=None, init=False, repr=False)
-    _deadline: float | None = field(default=None, init=False, repr=False)
-    # batches submitted by execute() and not yet collected, oldest first: (index of first circuit, future)
+    # when the first circuit began to compute, on this process's monotonic clock; None until it is known
+    _began: float | None = field(default=None, init=False, repr=False)
+    _began_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    # a weak reference to the Dask client that passes on what workers say about the batches, if there is one
+    _listening: Any = field(default=None, init=False, repr=False, compare=False)
+    # batches submitted by execute() and not yet collected, oldest first
     _in_flight: deque = field(default_factory=deque, init=False, repr=False, compare=False)
+    # batches that were out when a call of execute() raised, until they finish
+    _leftovers: Leftovers = field(default_factory=Leftovers, init=False, repr=False, compare=False)
     _lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _stop: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
 
@@ -210,15 +260,27 @@ class FlowContext:
         """Tie the context to one run of one template: its effective limits, outputs and time budget."""
         self._run_limits = limits
         self._output_specs = {output.key: output for output in outputs}
-        self._deadline = time.monotonic() + limits.max_run_seconds
+        self._began = None
 
     def _limits_in_effect(self) -> Limits | None:
         return self._run_limits if self._run_limits is not None else self.limits
 
+    def _computing_at(self, moment: float) -> None:
+        """Note that a circuit of the run was computing at ``moment``. The earliest one starts the time budget."""
+        # A lock of its own: Dask's event loop calls this, and must not wait for a submission in progress.
+        with self._began_lock:
+            if self._began is None or moment < self._began:
+                self._began = moment
+
     def _check_budget(self) -> None:
-        if self._deadline is not None and time.monotonic() > self._deadline:
-            budget = self._run_limits.max_run_seconds if self._run_limits is not None else "its"
-            raise LimitExceeded(f"the run used up its time budget of {budget} s")
+        """Raise when the time budget is used up. Call this only while there are circuits left to run or wait for."""
+        if self._run_limits is None or self._began is None:
+            return
+        budget = self._run_limits.max_run_seconds
+        if time.monotonic() - self._began >= budget:
+            raise LimitExceeded(
+                f"the run used up its time budget of {budget} s, counted from the start of its first circuit"
+            )
 
     def _report(self, method: str, *args: Any) -> None:
         # Progress is display data: a reporter that fails must not fail the run.
@@ -260,7 +322,6 @@ class FlowContext:
         if kind not in STEP_KINDS:
             raise ValueError(f"unknown step kind {kind!r}; the kinds are: {', '.join(STEP_KINDS)}")
         self.check_cancelled()
-        self._check_budget()
         self._seq += 1
         handle = StepHandle(self, self._seq, kind, dict(detail))
         self._report("step_started", handle.seq, key, title, kind, dict(handle.detail))
@@ -296,6 +357,38 @@ class FlowContext:
             validate_output(spec, value)
         self._report("output", key, value)
 
+    def check_circuit(self, circuit: QuantumCircuit, shots: int | None = None) -> int:
+        """Make sure, before anything is submitted, that ``circuit`` can run with ``shots`` shots.
+
+        A template's plan knows the width of the circuits it builds. What runs can be wider: placing a
+        circuit on a device moves its qubits through others. When the back end has a ``prepare`` hook,
+        the hook is called here as it will be called on the worker, and whatever it raises because the
+        circuit is too wide, would take too long or cannot be placed goes up unchanged. How wide a
+        placed circuit may be is for the hook to say, which knows the device and the engine;
+        ``limits.max_qubits`` bounds the circuit as the template built it.
+
+        Nothing is simulated. A template calls this with its largest circuit, and with the largest
+        number of shots it will ask for, before its first call of :meth:`execute`.
+
+        Args:
+            circuit: a circuit as it would be given to :meth:`execute`.
+            shots: the most shots a circuit like it will run with; the context's ``shots`` when None.
+
+        Returns:
+            The number of qubits of the circuit that will run.
+
+        Raises:
+            LimitExceeded: the circuit is wider than ``limits.max_qubits``.
+            Exception: whatever the hook raises, unchanged.
+        """
+        limits = self._limits_in_effect()
+        if limits is not None and circuit.num_qubits > limits.max_qubits:
+            raise LimitExceeded(f"this run needs {circuit.num_qubits} qubits; the limit is {limits.max_qubits}")
+        if self.backend.prepare is None:
+            return int(circuit.num_qubits)
+        ready, _ = self.backend.prepare(circuit, self.shots if shots is None else int(shots))
+        return int(ready.num_qubits)
+
     def execute(self, circuits: Sequence[QuantumCircuit], shots: int | None = None) -> list[dict[str, int]]:
         """Run ``circuits`` on the configured back end and return their counts in input order.
 
@@ -306,12 +399,19 @@ class FlowContext:
         counting from 0 across calls, runs with seed ``backend.seed + n`` when a seed is set.
 
         Cancellation is looked for before every batch is submitted, while a batch is awaited, and
-        after every batch, the last one included. Once it is seen, no further batch is submitted,
-        :class:`RunCancelled` is raised without waiting for the batches that are out, and those
-        batches are asked to cancel on the way. A cancelled run never returns counts to carry on
-        with. ``usage`` is updated as each batch returns, so it also counts a batch that finished
-        just as the run was cancelled. What can still happen to batches already submitted is
-        described under :meth:`cancel_in_flight`.
+        after every batch, the last one included. Once it is seen, no further batch is submitted and
+        :class:`RunCancelled` is raised without waiting for the batches that are out. A cancelled run
+        never returns counts to carry on with. ``usage`` is updated as each batch returns, so it also
+        counts a batch that finished just as the run was cancelled.
+
+        The time budget is looked at before every submission and while a batch is awaited, never when
+        nothing is left to wait for (see "The time budget" at the top of this module). A run whose
+        budget ends stops like a cancelled one.
+
+        Whatever makes this method raise, batches can still be out at that moment. The ones that have
+        not started are cancelled. One that is computing cannot be interrupted: it runs to its end,
+        its result is dropped, and :meth:`in_flight_keys` lists it until then. How to have it stop
+        earlier is described under :meth:`cancel_in_flight`.
 
         Args:
             circuits: the circuits, each with its measurements.
@@ -330,9 +430,9 @@ class FlowContext:
         circuits = list(circuits)
         shots = self.shots if shots is None else int(shots)
         self.check_cancelled()
-        self._check_budget()
         if not circuits:
             return []
+        self._check_budget()
 
         limits = self._limits_in_effect()
         if limits is not None and self.usage["circuits"] + len(circuits) > limits.max_circuits:
@@ -354,11 +454,11 @@ class FlowContext:
 
         def collect() -> None:
             with self._lock:
-                start, future = self._in_flight[0]
-            result = self._await(future)
+                batch = self._in_flight[0]
+            result = self._await(batch.future)
             with self._lock:
                 self._in_flight.popleft()
-            counts[start : start + len(result.counts)] = result.counts
+            counts[batch.start : batch.start + len(result.counts)] = result.counts
             self._account(result, shots)
             if step is not None:
                 step.update(circuits_done=step.detail["circuits_done"] + len(result.counts))
@@ -368,10 +468,10 @@ class FlowContext:
                 while len(self._in_flight) >= max_parallel:
                     collect()
                     self.check_cancelled()
-                    self._check_budget()
                 # Before every submission, not only when the window is full: once the run is seen
-                # to be cancelled, no further batch may be handed over.
+                # to be cancelled, or its time is up, no further batch may be handed over.
                 self.check_cancelled()
+                self._check_budget()
                 spec = self.backend
                 if spec.seed is not None:
                     spec = replace(spec, seed=spec.seed + first + start)
@@ -379,44 +479,42 @@ class FlowContext:
             while self._in_flight:
                 collect()
                 # After the last batch as well: a run cancelled while that batch was computing must
-                # stop here, not hand its counts on to the stage that follows.
+                # stop here, not hand its counts on to the stage that follows. The time budget is not
+                # looked at here: a batch that has returned is kept, and _await looks while it waits.
                 self.check_cancelled()
-                if self._in_flight:
-                    self._check_budget()
         except BaseException:
             # whatever went wrong, nothing this call submitted is wanted any more
             with self._lock:
-                abandoned = [future for _, future in self._in_flight]
+                abandoned = list(self._in_flight)
+                left = self._leftovers.take(abandoned)
                 self._in_flight.clear()
-            for future in abandoned:
-                _cancel(future)
+            for batch in abandoned:
+                batch.give_up()
+            self._leftovers.follow(left)
             raise
         return counts
 
     def in_flight_keys(self) -> list[str]:
         """The Dask keys of the circuit tasks :meth:`execute` has submitted that have not finished.
 
-        Empty when the task runner is not Dask: only a future that wraps a ``distributed.Future``
-        has a key. This is how whoever owns the cluster finds the workers that are computing for
-        this run when it has to stop them. Safe to call from another thread while :meth:`execute`
-        is waiting.
+        This is how whoever owns the cluster finds the workers that are computing for this run when it
+        has to stop them. A batch is listed from its submission until it has really finished, whatever
+        becomes of the run: also after :meth:`execute`, and the flow, have returned or raised because
+        the run was cancelled, its time was spent, another batch failed or for any other reason. While
+        a listed batch computes, the scheduler knows which worker it is on, unless
+        :meth:`cancel_in_flight` was called: a scheduler forgets what is cancelled, at once.
+
+        Empty when the task runner is not Dask: only a future that wraps a ``distributed.Future`` has
+        a key. Empty too once a cluster is gone that the flow had started for itself.
+
+        Safe to call at any time and from any thread. It asks neither the scheduler nor a worker: the
+        end of a batch is reported by its worker as it happens, and the loss of a worker is noticed
+        within seconds.
         """
         with self._lock:
-            futures = [future for _, future in self._in_flight]
-        keys: list[str] = []
-        for future in futures:
-            try:
-                wrapped = getattr(future, "wrapped_future", None)
-                key = getattr(wrapped, "key", None)
-                if key is None:
-                    continue
-                done = getattr(wrapped, "done", None)
-                if callable(done) and done():
-                    continue
-                keys.append(str(key))
-            except Exception as error:  # a future in an odd state must not break the caller
-                logger.debug("could not read the key of an in-flight batch: %s", error)
-        return keys
+            batches = [batch for batch in self._in_flight if batch.key is not None]
+            keys = [batch.key for batch in batches if not batch.finished()] + self._leftovers.keys()
+        return [str(key) for key in keys]
 
     def cancel_in_flight(self) -> None:
         """Cancel the batches :meth:`execute` has submitted, and submit no more.
@@ -439,21 +537,30 @@ class FlowContext:
 
         So after this call a queued batch may still start, and a running one keeps running; their
         results are discarded, never returned and never counted in ``usage``. Compute is stopped
-        for certain only by stopping the workers, which is the business of whoever owns the cluster
-        (:meth:`in_flight_keys` says which tasks are out).
+        for certain only by stopping the workers, which is the business of whoever owns the cluster.
+        It takes three steps, in this order:
+
+        1. Take :meth:`in_flight_keys` and ask the scheduler which workers hold them. It knows this
+           only until the next step.
+        2. Call this method, also when the run has ended already. A batch whose worker is lost is
+           otherwise given to another worker by Dask.
+        3. Stop those of the workers that are still computing one of the keys.
         """
         try:
             with self._lock:
                 self._stop.set()
-                futures = [future for _, future in self._in_flight]
-            for future in futures:
-                _cancel(future)
+                batches = list(self._in_flight)
+            for batch in batches:
+                batch.cancel()
+            self._leftovers.cancel()
         except Exception as error:  # pragma: no cover - nothing above is expected to raise
             logger.debug("cancelling in-flight batches failed: %s", error)
 
     # --- internals of execute ------------------------------------------------------------------
 
-    def _submit_batch(self, submit: Callable[..., Any], start: int, spec: BackendSpec, batch: list, shots: int) -> None:
+    def _submit_batch(
+        self, submit: Callable[..., Any], start: int, spec: BackendSpec, circuits: list, shots: int
+    ) -> None:
         """Hand one batch over and record it, unless :meth:`cancel_in_flight` got there first.
 
         The stop flag is read, the batch submitted and its future recorded under the lock in which
@@ -466,36 +573,61 @@ class FlowContext:
             with self._lock:
                 if self._stop.is_set():
                     raise RunCancelled("the run was cancelled")
-            future = submit(spec, batch, shots)
+            self._computing_at(time.monotonic())
+            submitted = Batch(start)
+            submitted.submitted_as(submit(spec, circuits, shots))
             with self._lock:
-                self._in_flight.append((start, future))
+                self._in_flight.append(submitted)
             return
+        reports = self._listening is not None and self._listening() is not None
+        submitted = Batch(start, on_start=lambda: self._computing_at(time.monotonic()), reports=reports)
+        report = {"report_as": submitted.id} if reports else {}
         with self._lock:
             if self._stop.is_set():
                 raise RunCancelled("the run was cancelled")
-            future = submit(spec, batch, shots)
-            self._in_flight.append((start, future))
+            submitted.submitted_as(submit(spec, circuits, shots, **report))
+            self._in_flight.append(submitted)
             cancelled_meanwhile = self._stop.is_set()
         if cancelled_meanwhile:
             # Only this thread could have set the flag while it held the lock: something reached
             # cancel_in_flight() from inside the submission, before this batch was on record.
-            _cancel(future)
+            submitted.cancel()
             raise RunCancelled("the run was cancelled")
 
-    def _submitter(self) -> Callable[[BackendSpec, list, int], Any]:
+    def _submitter(self) -> Callable[..., Any]:
         """How a batch is started: through the running flow's task runner, or directly when there is none."""
         try:
             from prefect.context import FlowRunContext
         except ImportError:
             return _run_inline
-        if FlowRunContext.get() is None:
+        flow_run = FlowRunContext.get()
+        if flow_run is None:
             return _run_inline
         from .tasks import run_circuits_task
 
+        self._listen(flow_run.task_runner)
         return run_circuits_task.submit
 
+    def _listen(self, task_runner: Any) -> None:
+        """Under Dask, have this process told when a worker starts a batch and when it is through with it.
+
+        Subscribing before the first submission leaves no gap: both go to the scheduler over the same
+        connection, in this order.
+        """
+        client = getattr(task_runner, "client", None)
+        if client is not None and self._listening is not None and self._listening() is client:
+            return
+        self._listening = None
+        if not callable(getattr(client, "subscribe_topic", None)):
+            return
+        try:
+            client.subscribe_topic(TOPIC, hear)
+            self._listening = weakref.ref(client)
+        except Exception as error:  # the start is then learned from the first result
+            logger.debug("cannot listen for the start of the circuits: %s", error)
+
     def _await(self, future: Any) -> RunResult:
-        """Wait for a batch, looking at the cancellation flag while it runs."""
+        """Wait for a batch, looking at the cancellation flag and the time budget while it runs."""
         wrapped = getattr(future, "wrapped_future", None)
         try:
             if wrapped is not None and hasattr(wrapped, "done") and hasattr(future, "wait"):
@@ -503,6 +635,10 @@ class FlowContext:
                     future.wait(timeout=self.poll_seconds)
                     if not wrapped.done():
                         self.check_cancelled()
+                        running = getattr(wrapped, "running", None)
+                        if callable(running) and running():
+                            self._computing_at(time.monotonic())
+                        self._check_budget()
             return future.result()
         except RunCancelled:
             raise
@@ -516,6 +652,9 @@ class FlowContext:
 
     def _account(self, result: RunResult, shots: int) -> None:
         done = len(result.counts)
+        if "task_seconds" in result.metadata:
+            # the batch ended before now, so it began no later than this
+            self._computing_at(time.monotonic() - float(result.metadata["task_seconds"]))
         self.usage["circuits"] += done
         self.usage["shots"] += done * shots
         self.usage["engine_seconds"] = float(self.usage["engine_seconds"]) + float(result.seconds)
@@ -525,17 +664,15 @@ class FlowContext:
             "device": result.device,
             "precision": result.precision,
         }
-        # what the run said about itself, except where it ran: a host name is not for a result file
-        info.update((key, value) for key, value in result.metadata.items() if key != "hostname" and key not in info)
+        info.update(
+            (key, value) for key, value in result.metadata.items() if key not in _NOT_PASSED_ON and key not in info
+        )
+        # one entry for the whole run, whose circuits come in batches and may not all have run alike
+        for key in _SAID_PER_CIRCUIT:
+            said = [str(value) for value in (self.engine_info.get(key), info.get(key)) if value is not None]
+            if said:
+                info[key] = "+".join(sorted({part for value in said for part in value.split("+")}))
+        if self.engine_info.get("reported_by_engine") is False and "reported_by_engine" in info:
+            info["reported_by_engine"] = False
         self.engine_info.clear()
         self.engine_info.update(info)
-
-
-def _cancel(future: Any) -> None:
-    """Ask the task runner to drop a batch that is no longer wanted. Best effort; never raises."""
-    try:
-        wrapped = getattr(future, "wrapped_future", None)
-        if wrapped is not None and hasattr(wrapped, "cancel"):
-            wrapped.cancel()
-    except Exception as error:
-        logger.debug("could not cancel a batch: %s", error)

@@ -10,7 +10,9 @@
 * **Hook unset.** The generic path: transpile to ``spec.basis_gates`` /
   ``spec.coupling_map`` when asked to and either is set, otherwise decompose only
   as far as the engine needs, then run everything on one back end built with
-  ``spec.noise_model``.
+  ``spec.noise_model``. The transpile may cancel and merge gates, except in a
+  circuit whose ``metadata["preserve_gates"]`` is true: that one is placed, routed
+  and translated only.
 
 Either way the counts come back keyed by one bitstring per outcome, as wide as
 the circuit has classical bits and with the rightmost character being classical
@@ -29,7 +31,7 @@ from dataclasses import replace, dataclass
 from collections.abc import Mapping, Sequence
 
 from . import engines
-from .spec import BackendSpec
+from .spec import PRESERVE_GATES, BackendSpec
 from .engines import EngineRunError, EngineUnavailable
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -54,15 +56,23 @@ class RunResult:
         counts: one counts dictionary per circuit, in input order. Every key is one bitstring with a
             character per classical bit of the circuit, in Qiskit's order: the rightmost character is
             classical bit 0, the first bit the circuit declares. There are no spaces between registers.
-        seconds: wall time of the engine call(s), without the device hook or any transpile.
+        seconds: wall time of the engine call(s) added up, without the device hook or any transpile.
+            It includes whatever the engine does before it simulates, such as starting a process or
+            setting up a device.
         engine: the engine that ran, ``"aer"`` or ``"qsimadv"``.
         engine_version: the version the engine reports.
-        device: ``"CPU"`` or ``"GPU"``.
-        precision: ``"single"`` or ``"double"``; None when the engine's default is not known.
+        device: the device the circuits ran on, ``"CPU"`` or ``"GPU"``, as the engine reports it for each
+            circuit. It can differ from the one asked for: a simulation method may exist on one device
+            only. Circuits that ran on different devices give both, ``"CPU+GPU"``.
+        precision: ``"single"`` or ``"double"``, from the options the back end ran with; None when the
+            engine's default is not known.
         metadata: further facts about the run and about the process that ran it, which on a cluster is
             a worker and not the caller: ``hostname``, ``qiskit_version`` (the Qiskit that process
             imported, or None), ``batch_job_id`` (the Slurm job it runs in, or None outside one),
-            ``method``, ``noisy``, and for ``qsimadv`` ``sampling_mode``, ``trajectories`` and
+            ``method`` (the simulation method the engine reports, joined by ``+`` in alphabetical order
+            when circuits ran with different ones), ``reported_by_engine`` (False when the engine does
+            not say which method and device ran a circuit; what was asked for is then given in their
+            place), ``noisy``, and for ``qsimadv`` ``sampling_mode``, ``trajectories`` and
             ``dispatch_path``.
     """
 
@@ -83,7 +93,7 @@ def _gate_names(circuit: Any) -> set[str]:
 
 
 def _decompose_to(circuits: list, basis_gates: Sequence[str], seed: int | None) -> list:
-    """Rewrite the circuits that use a gate outside ``basis_gates``; leave the others alone."""
+    """Rewrite the circuits that use a gate outside ``basis_gates``, gate by gate; leave the others alone."""
     basis = {str(gate) for gate in basis_gates}
     if all(_gate_names(circuit) <= basis for circuit in circuits):
         return circuits
@@ -99,21 +109,53 @@ def _decompose_to(circuits: list, basis_gates: Sequence[str], seed: int | None) 
     ]
 
 
+def _is_on_target(spec: BackendSpec, circuit: Any) -> bool:
+    """True if ``circuit`` can run on the target of ``spec`` as it is, qubit ``i`` being the target's qubit ``i``."""
+    if spec.basis_gates and not _gate_names(circuit) <= set(spec.basis_gates):
+        return False
+    if not spec.coupling_map:
+        return True
+    pairs = set(spec.coupling_map)
+    qubits = {qubit for pair in pairs for qubit in pair}
+    for instruction in circuit.data:
+        on = tuple(circuit.find_bit(qubit).index for qubit in instruction.qubits)
+        if not qubits.issuperset(on) or getattr(instruction.operation, "blocks", ()):
+            return False
+        if len(on) > 1 and instruction.operation.name not in _NON_GATE_OPS and on not in pairs:
+            return False
+    return True
+
+
+def _to_target(spec: BackendSpec, circuit: Any) -> Any:
+    """``circuit`` on the caller's target: placed, routed, translated to its gates and lightly optimised.
+
+    A circuit marked with ``PRESERVE_GATES`` is not optimised, and not touched if it is on the target already.
+    """
+    target = {
+        "basis_gates": list(spec.basis_gates) if spec.basis_gates else None,
+        "coupling_map": [list(edge) for edge in spec.coupling_map] if spec.coupling_map else None,
+        "seed_transpiler": spec.seed,
+    }
+    if not (circuit.metadata or {}).get(PRESERVE_GATES):
+        from qiskit import transpile
+
+        return transpile(circuit, optimization_level=1, **target)
+    if _is_on_target(spec, circuit):
+        return circuit
+    from qiskit.transpiler import generate_preset_pass_manager
+
+    stages = generate_preset_pass_manager(optimization_level=1, **target)
+    # Gates are cancelled and merged in the last stage, but in the first one as well. The first stage of
+    # level 0 has nothing of the kind: it only takes apart what acts on more than two qubits.
+    stages.init = generate_preset_pass_manager(optimization_level=0, **target).init
+    stages.optimization = None
+    return stages.run(circuit)
+
+
 def _generic_transpile(spec: BackendSpec, circuits: list, transpile_to_target: bool) -> list:
     """The stand-alone path: to the caller's target if there is one, else only what a noisy run needs."""
     if transpile_to_target and (spec.basis_gates or spec.coupling_map):
-        from qiskit import transpile
-
-        return [
-            transpile(
-                circuit,
-                basis_gates=list(spec.basis_gates) if spec.basis_gates else None,
-                coupling_map=[list(edge) for edge in spec.coupling_map] if spec.coupling_map else None,
-                optimization_level=1,
-                seed_transpiler=spec.seed,
-            )
-            for circuit in circuits
-        ]
+        return [_to_target(spec, circuit) for circuit in circuits]
     model_basis = getattr(spec.noise_model, "basis_gates", None)
     if model_basis:
         # A noise model is keyed on gate names, so the circuit has to be written in the model's gates
@@ -291,6 +333,43 @@ def _reported_run_info(job: Any) -> dict:
         return {}
 
 
+def _experiment_metadata(result: Any, how_many: int) -> list[dict]:
+    """What the engine says about each circuit it ran; an empty dictionary where it says nothing.
+
+    Aer describes every circuit in the ``metadata`` of its experiment result, with the ``method`` and
+    the ``device`` it really used among it.
+    """
+    said: list[dict] = []
+    experiments = getattr(result, "results", None) or []
+    for index in range(how_many):
+        metadata = getattr(experiments[index], "metadata", None) if index < len(experiments) else None
+        said.append(dict(metadata) if isinstance(metadata, Mapping) else {})
+    return said
+
+
+def _joined(values: Sequence[str]) -> str:
+    """The value all circuits share, or the different ones joined by ``+`` in alphabetical order."""
+    return "+".join(sorted(set(values)))
+
+
+def _what_ran(spec: BackendSpec, experiments: Sequence[Mapping[str, Any]], precisions: Sequence[str]) -> dict:
+    """The method, device and precision that ran, and whether the engine is the one that says so.
+
+    Args:
+        spec: what was asked for.
+        experiments: the engine's own description of every circuit (:func:`_experiment_metadata`).
+        precisions: the precision option of every back end that ran, where it is set.
+    """
+    methods = [str(one.get("method") or spec.method) for one in experiments] or [str(spec.method)]
+    devices = [str(one.get("device") or spec.device).upper() for one in experiments] or [str(spec.device).upper()]
+    return {
+        "method": _joined(methods),
+        "device": _joined(devices),
+        "precision": _joined(precisions) if precisions else spec.precision,
+        "reported_by_engine": bool(experiments) and all(one.get("method") and one.get("device") for one in experiments),
+    }
+
+
 def _sampling_facts(reported: dict, asked: str | None, shots: int) -> dict:
     """How a qsimadv run drew its shots: the mode in force, and the facts behind it.
 
@@ -309,32 +388,41 @@ def _sampling_facts(reported: dict, asked: str | None, shots: int) -> dict:
 
 def _execute(
     engine: str, backend: Any, circuits: list, shots: int, seeds: list[int] | None
-) -> tuple[list[dict[str, int]], float, dict]:
-    """Run one group of circuits on one back end. Returns (counts, engine seconds, reported run info)."""
+) -> tuple[list[dict[str, int]], float, dict, list[dict]]:
+    """Run one group of circuits on one back end.
+
+    Returns ``(counts, engine seconds, reported run info, what the engine says about each circuit)``.
+    """
     counts: list[dict[str, int]] = []
+    said: list[dict] = []
     info: dict = {}
+
+    def collect(job: Any, ran: list) -> None:
+        result = job.result()
+        counts.extend(_counts_of(result, ran))
+        said.extend(_experiment_metadata(result, len(ran)))
+
     started = time.perf_counter()
     try:
         if seeds is None:
             job = backend.run(circuits, shots=shots)
-            counts = _counts_of(job.result(), circuits)
+            collect(job, circuits)
             info = _reported_run_info(job)
         elif engine == "qsimadv":
             # one call, one seed per circuit: the simulator starts once for the whole group
             per_circuit = [seed % _QSIMADV_SEED_MODULUS for seed in seeds]
             job = backend.run(circuits, shots=shots, seed_simulator=per_circuit)
-            counts = _counts_of(job.result(), circuits)
+            collect(job, circuits)
             info = _reported_run_info(job)
         else:
             # Aer takes one seed per call, so each circuit is its own call and gets exactly seed + i
             for circuit, seed in zip(circuits, seeds):
-                job = backend.run(circuit, shots=shots, seed_simulator=seed)
-                counts.extend(_counts_of(job.result(), [circuit]))
+                collect(backend.run(circuit, shots=shots, seed_simulator=seed), [circuit])
     except (EngineRunError, EngineUnavailable):
         raise
     except Exception as exc:
         raise _engine_error(engine, exc) from exc
-    return counts, time.perf_counter() - started, info
+    return counts, time.perf_counter() - started, info, said
 
 
 def run_circuits(
@@ -350,7 +438,10 @@ def run_circuits(
 
     Args:
         spec: the engine, device, noise and target to use.
-        circuits: the circuits, each with its measurements.
+        circuits: the circuits, each with its measurements. One whose ``metadata["preserve_gates"]`` is
+            true runs gate for gate: it is placed, routed and translated to the gates of its target, and
+            no gate is cancelled or merged with another. In stand-alone mode this function sees to it;
+            a ``spec.prepare`` hook is expected to do the same.
         shots: shots per circuit.
         transpile_to_target: in stand-alone mode, transpile to ``spec.basis_gates`` / ``spec.coupling_map``
             when either is set. Pass False for circuits that are already on the target. Ignored when
@@ -388,13 +479,18 @@ def run_circuits(
     seconds = 0.0
     engine_version = ""
     reported: dict = {}
+    experiments: list[dict] = []
+    precisions: list[str] = []
     for noise_model, positions, ready in groups:
         backend = engines.make_backend(replace(spec, noise_model=noise_model, prepare=None))
         engine_version = str(getattr(backend, "backend_version", "") or engine_version)
         if spec.prepare is None:
             ready = _engine_native(spec, backend, ready)
         group_seeds = None if seeds is None else [seeds[index] for index in positions]
-        group_counts, elapsed, info = _execute(spec.engine, backend, ready, shots, group_seeds)
+        group_counts, elapsed, info, said = _execute(spec.engine, backend, ready, shots, group_seeds)
+        experiments.extend(said)
+        if precision := getattr(getattr(backend, "options", None), "precision", None):
+            precisions.append(str(precision))
         seconds += elapsed
         reported = reported or info
         for index, one in zip(positions, group_counts):
@@ -404,13 +500,15 @@ def run_circuits(
         backend = engines.make_backend(replace(spec, prepare=None))
         engine_version = str(getattr(backend, "backend_version", "") or "")
 
+    ran = _what_ran(spec, experiments, precisions)
     metadata: dict[str, Any] = {
         "hostname": socket.gethostname(),
         # Facts only the process that ran the circuits can give. On a cluster that is a worker: its
         # Qiskit is the one that transpiled and ran them, whatever the caller has installed.
         "qiskit_version": _qiskit_version(),
         "batch_job_id": _batch_job_id(),
-        "method": spec.method,
+        "method": ran["method"],
+        "reported_by_engine": ran["reported_by_engine"],
         "noisy": any(noise_model is not None for noise_model, _, _ in groups),
     }
     if spec.engine == "qsimadv":
@@ -421,7 +519,7 @@ def run_circuits(
         seconds=seconds,
         engine=spec.engine,
         engine_version=engine_version,
-        device=spec.device,
-        precision=spec.precision or engines.default_precision(spec.engine, spec.method, spec.device),
+        device=ran["device"],
+        precision=ran["precision"] or engines.default_precision(spec.engine, spec.method, spec.device),
         metadata=metadata,
     )
