@@ -103,6 +103,13 @@ lint.ignore = ["F401", "E401", "E402", "F841", "E741"]
 lint.extend-select = ["F541", "E711"]
 indent-width = 4
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "sim: executes circuits on a real simulator engine (run on a cluster with scripts/run_sim_tests.sh)",
+    "slow: takes long or starts extra processes, such as a local Dask cluster",
+]
+
 [project.urls]
 Documentation = "https://pawseysc.github.io/vqpu-hybrid-workflow/"
 Repository = "https://github.com/PawseySC/vqpu-hybrid-workflow.git"
@@ -148,6 +155,11 @@ braket = [
 ]
 cudaq = [
     "cudaq",
+]
+# simulator engines used by qbitbridge.sim and qbitbridge.algorithms
+sim = [
+    "qiskit",
+    "qiskit-aer",
 ]
 
 all = [
