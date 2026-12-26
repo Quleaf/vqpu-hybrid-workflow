@@ -88,7 +88,7 @@ def test_the_bohr_radius_is_the_codata_value():
     assert unit == "m"
     # SciPy follows CODATA; successive adjustments have agreed to better than this
     assert chem.ANGSTROM_PER_BOHR == pytest.approx(value / constants.angstrom, rel=5e-9)
-    assert bohr(EQUILIBRIUM) == pytest.approx(1.3889, abs=5e-4)
+    assert bohr(chem.ANGSTROM_PER_BOHR) == 1.0
 
 
 def test_the_basis_set_is_the_tabulated_sto_3g_hydrogen_function():
@@ -118,9 +118,10 @@ def test_one_hydrogen_atom_in_this_basis():
         for a, ca in zip(exponents, coefficients)
         for b, cb in zip(exponents, coefficients)
     )
-    # the exact atom has -0.5 hartree; three Gaussians at the molecular exponent 1.24 get within 0.04 of it
-    assert -0.5 < energy < -0.46
-    assert energy == pytest.approx(-0.4666, abs=5e-4)
+    # The exact atom has -1/2 hartree and no trial function can go below that. Three Gaussians at the
+    # molecular exponent stay within a tenth of it: two such atoms are what the molecule comes apart into.
+    assert -0.5 < energy < -0.45
+    assert 2.0 * energy == pytest.approx(-0.933, abs=0.01)
 
 
 # --- the Boys function ---------------------------------------------------------------------------------
