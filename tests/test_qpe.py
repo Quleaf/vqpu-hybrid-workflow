@@ -115,17 +115,26 @@ def ideal_counts(phase: float):
 
 def test_spec():
     assert get_algorithm("qpe") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("qpe", "1.0.0", "phase")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("qpe", "1.1.0", "phase")
     assert SPEC.limits == Limits(max_qubits=16, max_circuits=16, max_iterations=0, max_parallel=8, max_run_seconds=900)
     assert [(output.key, output.type) for output in SPEC.outputs] == [
         ("counts", "counts"),
         ("estimated_phase", "scalar"),
         ("error", "scalar"),
+        ("winning_share", "scalar"),
         ("precision_curve", "series"),
         ("circuit", "circuit"),
     ]
     assert SPEC.title and SPEC.summary
     assert all(output.title and output.description for output in SPEC.outputs)
+
+
+def test_descriptions_promise_a_smaller_error_only_without_noise():
+    assert "halves the bound on the error of a device without noise" in SPEC.summary
+    assert "make the error grow" in SPEC.summary
+    described = {output.key: output.description for output in SPEC.outputs}
+    assert "the measured error need not" in described["precision_curve"]
+    assert "logical circuit" in described["circuit"]
 
 
 def test_parameter_schema_drives_a_form():
@@ -484,6 +493,7 @@ def test_analysis_of_hand_written_counts():
     assert analysis["largest_index"] == 2
     assert analysis["estimated_phase"] == 0.3125
     assert analysis["error"] == pytest.approx(1 / 48)
+    assert analysis["winning_share"] == 0.69  # of the largest circuit's shots
 
 
 def test_analysis_of_an_exact_phase_has_no_error():
@@ -518,6 +528,15 @@ def test_analysis_reports_the_circuit_with_the_most_counting_qubits_whatever_the
     assert analysis["estimates"] == [0.3125, 0.25, 0.375]
 
 
+def test_the_winning_share_is_that_of_the_outcome_the_estimate_is_read_from():
+    largest = {"0101": 30, "0110": 30, "0000": 40}
+    analysis = qpe.analyse_counts(0.3125, [4, 1], [largest, {"0": 99, "1": 1}])
+    assert analysis["estimated_phase"] == 0.0 and analysis["winning_share"] == 0.4
+    # without noise the likelier neighbour of any phase gets at least 4 / pi^2 of the shots
+    for phase in (0.0, 1 / 3, 0.34375, 0.1):
+        assert max(ideal_distribution(phase, 4)) >= 4 / math.pi**2 - 1e-12
+
+
 def test_analysis_needs_one_counts_per_number_of_counting_qubits():
     with pytest.raises(ValueError):
         qpe.analyse_counts(0.25, [2, 3], [{"01": 1}])
@@ -538,6 +557,7 @@ def test_run_with_one_size_executes_one_circuit(recorder):
     assert outputs["counts"] == {"counts": {"1101": 1000}, "shots": 1000}
     assert outputs["estimated_phase"] == {"value": 0.8125, "unit": None}
     assert outputs["error"] == {"value": 0.0, "unit": None}
+    assert outputs["winning_share"] == {"value": 1.0, "unit": None}
     curve = outputs["precision_curve"]
     assert (curve["x_label"], curve["y_label"]) == ("Counting qubits", "Phase error")
     assert curve["series"] == [
@@ -591,6 +611,7 @@ def test_run_reports_a_noisy_result_honestly(recorder):
     assert_outputs_have_their_declared_shapes(SPEC, outputs)
     assert outputs["estimated_phase"]["value"] == 0.6875
     assert outputs["error"]["value"] == pytest.approx(0.125)
+    assert outputs["winning_share"]["value"] == 0.45
     assert outputs["precision_curve"]["series"][0]["y"] == pytest.approx([0.125])
 
 
@@ -613,7 +634,7 @@ def test_run_algorithm_runs_a_range_in_parallel(prefect_harness, recorder):
         outputs = run_algorithm("qpe", {"phase": 1 / 3, "counting_qubits": {"min": 1, "max": 6}}, ctx)
 
     assert_outputs_have_their_declared_shapes(SPEC, outputs)
-    assert list(outputs) == ["counts", "estimated_phase", "error", "precision_curve", "circuit"]
+    assert list(outputs) == ["counts", "estimated_phase", "error", "winning_share", "precision_curve", "circuit"]
     assert sorted(circuit.name for circuit in engine.circuits) == [f"qpe-{size}" for size in range(1, 7)]
     assert 3 <= engine.max_in_flight <= SPEC.limits.max_parallel
     # each circuit got its own seed, whatever order the batches ran in
@@ -697,6 +718,7 @@ def test_run_algorithm_on_a_real_engine_reads_the_bits_in_the_right_order(prefec
     assert outputs["counts"] == {"counts": {"1101": 400}, "shots": 400}
     assert outputs["estimated_phase"]["value"] == 0.8125  # and not 0.6875, its mirror image
     assert outputs["error"]["value"] == 0.0
+    assert outputs["winning_share"]["value"] == 1.0
     assert outputs["precision_curve"]["series"][0] == {"name": "measured", "x": [4], "y": [0.0]}
     assert [step[3] for step in recorder.steps] == ["completed"] * 3
     assert ctx.usage["circuits"] == 1 and ctx.usage["shots"] == 400 and ctx.usage["engine_seconds"] > 0
@@ -726,6 +748,7 @@ def test_a_phase_between_grid_points_is_rounded_within_the_resolution_at_every_s
         assert error <= bound + 1e-12, f"t={size}: error {error} is above the resolution {bound}"
     assert outputs["estimated_phase"]["value"] == 21 / 64
     assert outputs["error"]["value"] == pytest.approx(1 / 192)
+    assert outputs["winning_share"]["value"] == pytest.approx(max(ideal_distribution(phase, 6)), abs=0.04)
     assert ctx.usage["circuits"] == 5 and ctx.usage["shots"] == 5 * SIM_SHOTS
 
 

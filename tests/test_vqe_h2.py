@@ -107,7 +107,7 @@ class TwoStateModel:
 
 def test_spec():
     assert get_algorithm("vqe-h2") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("vqe-h2", "1.0.0", "variational")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("vqe-h2", "1.1.0", "variational")
     assert SPEC.limits == Limits(
         max_qubits=2, max_circuits=6000, max_iterations=100, max_parallel=4, max_run_seconds=3600
     )
@@ -124,6 +124,16 @@ def test_spec():
     assert set(SINGLE_OUTPUTS) | set(SCAN_OUTPUTS) == {output.key for output in SPEC.outputs}
     assert SPEC.title and SPEC.summary
     assert all(output.title and output.description for output in SPEC.outputs)
+
+
+def test_descriptions_say_what_the_exact_energy_is_exact_for():
+    described = {output.key: output.description for output in SPEC.outputs}
+    for key in ("energy_curve", "dissociation_curve"):
+        assert '"exact in STO-3G"' in described[key] and "without shots or device noise" in described[key]
+    assert "not the energy of the real molecule" in described["exact_energy"]
+    assert "mean of the two points" in described["energy_curve"]
+    assert "lowest measured energy of all iterations, not those of the last" in described["parameters"]
+    assert "logical circuit" in described["circuit"]
 
 
 def test_parameter_schema_drives_a_form():
@@ -516,7 +526,7 @@ def test_loop_publishes_the_energy_curve_as_it_grows(recorder):
         measured, exact, hartree_fock = value["series"]
         iterations = list(range(1, length + 1))
         assert measured == {"name": "VQE", "x": iterations, "y": curve[:length]}
-        assert exact == {"name": "exact", "x": iterations, "y": [problem.exact_energy] * length}
+        assert exact == {"name": "exact in STO-3G", "x": iterations, "y": [problem.exact_energy] * length}
         assert hartree_fock == {"name": "Hartree-Fock", "x": iterations, "y": [problem.hartree_fock_energy] * length}
     assert curve[0] == pytest.approx(problem.hartree_fock_energy)  # theta = 0 is the Hartree-Fock state
     kinds = [event[0] for event in recorder.events if event[0] in ("step_started", "step_finished", "output")]
@@ -643,11 +653,11 @@ def test_run_at_one_bond_length_produces_the_single_outputs(recorder):
     assert measured["y"][0] == pytest.approx(problem.hartree_fock_energy, abs=1e-5)  # the run starts at Hartree-Fock
     assert set(exact["y"]) == {problem.exact_energy} and set(hartree_fock["y"]) == {problem.hartree_fock_energy}
 
-    # the steps: the Hamiltonian, one per iteration, the final measurement, the analysis
+    # the steps: the Hamiltonian, the check of the circuits, one per iteration, the final measurement, the analysis
     assert recorder.steps == (
-        [(1, "hamiltonian", "classical", "completed")]
-        + [(seq, "iteration", "circuits", "completed") for seq in range(2, iterations + 2)]
-        + [(iterations + 2, "measure", "circuits", "completed"), (iterations + 3, "analyse", "classical", "completed")]
+        [(1, "hamiltonian", "classical", "completed"), (2, "check", "classical", "completed")]
+        + [(seq, "iteration", "circuits", "completed") for seq in range(3, iterations + 3)]
+        + [(iterations + 3, "measure", "circuits", "completed"), (iterations + 4, "analyse", "classical", "completed")]
     )
     hamiltonian_finished = recorder.named("step_finished")[0][3]
     assert hamiltonian_finished == {
@@ -663,10 +673,10 @@ def test_run_at_one_bond_length_produces_the_single_outputs(recorder):
     assert [call.shots for call in engine.calls] == [shots] * (2 * iterations) + [4 * shots] * 2
     assert ctx.usage["circuits"] == 2 * (iterations + 1)
     finished = {event[1]: event[3] for event in recorder.named("step_finished")}
-    for seq in range(2, iterations + 2):
+    for seq in range(3, iterations + 3):
         assert (finished[seq]["circuits_total"], finished[seq]["circuits_done"]) == (2, 2)
-        assert finished[seq]["objective"] == measured["y"][seq - 2]
-    assert finished[iterations + 2]["shots"] == 4 * shots
+        assert finished[seq]["objective"] == measured["y"][seq - 3]
+    assert finished[iterations + 3]["shots"] == 4 * shots
 
     (row,) = outputs["parameters"]["rows"]
     assert outputs["parameters"]["columns"] == ["parameter", "value (radians)"]
@@ -694,7 +704,11 @@ def test_run_of_a_scan_goes_through_the_bond_lengths_in_order(recorder):
     assert_outputs_have_their_declared_shapes(SPEC, outputs, SCAN_OUTPUTS)
     measured, exact, hartree_fock = outputs["dissociation_curve"]["series"]
     assert outputs["dissociation_curve"]["x_label"] == "Bond length (angstrom)"
-    assert [series["name"] for series in outputs["dissociation_curve"]["series"]] == ["VQE", "exact", "Hartree-Fock"]
+    assert [series["name"] for series in outputs["dissociation_curve"]["series"]] == [
+        "VQE",
+        "exact in STO-3G",
+        "Hartree-Fock",
+    ]
     assert measured["x"] == exact["x"] == hartree_fock["x"] == lengths
     assert exact["y"] == [model.problem.exact_energy for model in models]
     assert hartree_fock["y"] == [model.problem.hartree_fock_energy for model in models]
@@ -705,7 +719,7 @@ def test_run_of_a_scan_goes_through_the_bond_lengths_in_order(recorder):
     assert table["columns"] == [
         "bond length (angstrom)",
         "VQE (hartree)",
-        "exact (hartree)",
+        "exact in STO-3G (hartree)",
         "error (hartree)",
         "iterations",
     ]
@@ -716,11 +730,13 @@ def test_run_of_a_scan_goes_through_the_bond_lengths_in_order(recorder):
     iterations = [row[4] for row in table["rows"]]
     assert all(isinstance(count, int) and 1 <= count <= 40 for count in iterations)
 
-    # per bond length: the Hamiltonian, the iterations, the final measurement; one analysis at the very end
+    # per bond length: the Hamiltonian, the iterations, the final measurement; the circuits are checked once,
+    # before the first iteration, and there is one analysis at the very end
     keys = [step[1] for step in recorder.steps]
     expected_keys = []
     for count in iterations:
         expected_keys += ["hamiltonian"] + ["iteration"] * count + ["measure"]
+    expected_keys.insert(1, "check")
     assert keys == expected_keys + ["analyse"]
     assert all(step[3] == "completed" for step in recorder.steps)
     started = recorder.named("step_started")
@@ -756,10 +772,13 @@ def test_run_with_spsa_sends_all_four_circuits_of_an_iteration_in_one_call(recor
         outputs = SPEC.run(params_of(optimizer="spsa", max_iterations=30, seed=4), ctx)
 
     assert_outputs_have_their_declared_shapes(SPEC, outputs, SINGLE_OUTPUTS)
-    assert [step[1] for step in recorder.steps] == ["hamiltonian"] + ["iteration"] * 30 + ["measure", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["hamiltonian", "check"] + ["iteration"] * 30 + [
+        "measure",
+        "analyse",
+    ]
     assert len(engine.circuits) == 30 * 4 + 2 and ctx.usage["circuits"] == 122
     finished = {event[1]: event[3] for event in recorder.named("step_finished")}
-    for seq in range(2, 32):
+    for seq in range(3, 33):
         assert (finished[seq]["circuits_total"], finished[seq]["circuits_done"]) == (4, 4)
     # the first iteration looks to either side of the Hartree-Fock state by SPSA's first perturbation
     first = [rotation_angles(circuit)[0] for circuit in engine.circuits[:4]]
@@ -803,7 +822,10 @@ def test_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):
     assert_outputs_have_their_declared_shapes(SPEC, outputs, SINGLE_OUTPUTS)
     assert recorder.outputs == outputs
     iterations = len(outputs["energy_curve"]["series"][0]["y"])
-    assert [step[1] for step in recorder.steps] == ["hamiltonian"] + ["iteration"] * iterations + ["measure", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["hamiltonian", "check"] + ["iteration"] * iterations + [
+        "measure",
+        "analyse",
+    ]
     assert sorted(seed for call in engine.calls for seed in call.seeds) == list(range(70, 70 + 2 * iterations + 2))
     assert len([event for event in recorder.named("output") if event[1] == "energy_curve"]) == iterations + 1
 
@@ -847,9 +869,10 @@ def test_run_algorithm_reports_a_run_cancelled_mid_loop_as_cancelled(prefect_har
 
     assert recorder.steps == [
         (1, "hamiltonian", "classical", "completed"),
-        (2, "iteration", "circuits", "completed"),
+        (2, "check", "classical", "completed"),
         (3, "iteration", "circuits", "completed"),
-        (4, "iteration", "circuits", "cancelled"),
+        (4, "iteration", "circuits", "completed"),
+        (5, "iteration", "circuits", "cancelled"),
     ]
     assert set(recorder.outputs) == {"energy_curve"}
     assert len(recorder.outputs["energy_curve"]["series"][0]["y"]) == 2
@@ -869,8 +892,8 @@ def test_command_line_runs_the_template_and_leaves_out_what_does_not_apply(prefe
     iterations = len(result["outputs"]["energy_curve"]["series"][0]["y"])
     assert result["usage"]["circuits"] == 2 * (iterations + 1)
     assert "step 1 [hamiltonian] Build the Hamiltonian at 0.735 angstrom" in captured.err
-    assert f"step {iterations + 2} [measure]" in captured.err and f"step {iterations + 3} [analyse]" in captured.err
-    assert "step 2 [iteration] Optimiser iteration 1: started (circuits)" in captured.err
+    assert f"step {iterations + 3} [measure]" in captured.err and f"step {iterations + 4} [analyse]" in captured.err
+    assert "step 3 [iteration] Optimiser iteration 1: started (circuits)" in captured.err
 
     assert cli.main(["run", "vqe-h2", "--params", '{"bond_length": 5}']) == 2
     assert "outside the range this template covers" in capsys.readouterr().err
@@ -985,7 +1008,10 @@ def test_ucc_reaches_the_exact_energy_at_the_equilibrium_bond_length(prefect_har
     iterations = len(measured)
     assert 1 <= iterations <= 40
     assert measured[0] == pytest.approx(problem.hartree_fock_energy, abs=0.02)  # the search starts at Hartree-Fock
-    assert [step[1] for step in recorder.steps] == ["hamiltonian"] + ["iteration"] * iterations + ["measure", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["hamiltonian", "check"] + ["iteration"] * iterations + [
+        "measure",
+        "analyse",
+    ]
     assert all(step[3] == "completed" for step in recorder.steps)
     assert ctx.usage["circuits"] == 2 * (iterations + 1)
     assert ctx.usage["shots"] == 2 * iterations * SIM_SHOTS + 2 * 4 * SIM_SHOTS

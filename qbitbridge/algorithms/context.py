@@ -353,6 +353,38 @@ class FlowContext:
             validate_output(spec, value)
         self._report("output", key, value)
 
+    def check_circuit(self, circuit: QuantumCircuit, shots: int | None = None) -> int:
+        """Make sure, before anything is submitted, that ``circuit`` can run with ``shots`` shots.
+
+        A template's plan knows the width of the circuits it builds. What runs can be wider: placing a
+        circuit on a device moves its qubits through others. When the back end has a ``prepare`` hook,
+        the hook is called here as it will be called on the worker, and whatever it raises because the
+        circuit is too wide, would take too long or cannot be placed goes up unchanged. How wide a
+        placed circuit may be is for the hook to say, which knows the device and the engine;
+        ``limits.max_qubits`` bounds the circuit as the template built it.
+
+        Nothing is simulated. A template calls this with its largest circuit, and with the largest
+        number of shots it will ask for, before its first call of :meth:`execute`.
+
+        Args:
+            circuit: a circuit as it would be given to :meth:`execute`.
+            shots: the most shots a circuit like it will run with; the context's ``shots`` when None.
+
+        Returns:
+            The number of qubits of the circuit that will run.
+
+        Raises:
+            LimitExceeded: the circuit is wider than ``limits.max_qubits``.
+            Exception: whatever the hook raises, unchanged.
+        """
+        limits = self._limits_in_effect()
+        if limits is not None and circuit.num_qubits > limits.max_qubits:
+            raise LimitExceeded(f"this run needs {circuit.num_qubits} qubits; the limit is {limits.max_qubits}")
+        if self.backend.prepare is None:
+            return int(circuit.num_qubits)
+        ready, _ = self.backend.prepare(circuit, self.shots if shots is None else int(shots))
+        return int(ready.num_qubits)
+
     def execute(self, circuits: Sequence[QuantumCircuit], shots: int | None = None) -> list[dict[str, int]]:
         """Run ``circuits`` on the configured back end and return their counts in input order.
 

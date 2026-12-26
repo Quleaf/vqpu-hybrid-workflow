@@ -45,7 +45,13 @@ from .base import (
     AlgorithmSpec,
     describe_validation_error,
 )
-from .outputs import table_value, scalar_value, series_value, circuit_value
+from .outputs import (
+    LOGICAL_CIRCUIT,
+    table_value,
+    scalar_value,
+    series_value,
+    circuit_value,
+)
 from .registry import register
 from .optimizers import (
     EVALUATIONS_PER_ITERATION,
@@ -109,6 +115,14 @@ GROUPS_PER_EVALUATION = 2
 # 1.5 keeps the first steps stable at the stiff end and still arrives within the default 40
 # iterations at the soft end.
 SPSA_LEARNING_RATE = 1.5
+
+# What the curves and the table call the lowest eigenvalue of the Hamiltonian. It is exact for this basis,
+# which is a small one: the real molecule lies lower.
+EXACT = "exact in STO-3G"
+
+# Every angle of the circuits that are checked before a run. A gate at a special angle such as 0, where the
+# optimiser starts, can be dropped before the circuit runs, and the check is about the circuit in full.
+_CHECK_ANGLE = 0.5
 
 
 class BondLengthScan(pydantic.BaseModel):
@@ -456,7 +470,7 @@ def _energy_curve(curve: Sequence[float], problem: H2Hamiltonian) -> dict:
         "Energy (hartree)",
         [
             ("VQE", iterations, list(curve)),
-            ("exact", iterations, [problem.exact_energy] * len(curve)),
+            (EXACT, iterations, [problem.exact_energy] * len(curve)),
             ("Hartree-Fock", iterations, [problem.hartree_fock_energy] * len(curve)),
         ],
     )
@@ -469,7 +483,7 @@ def _dissociation_curve(rows: Sequence[Mapping[str, Any]]) -> dict:
         "Energy (hartree)",
         [
             ("VQE", lengths, [row["energy"] for row in rows]),
-            ("exact", lengths, [row["exact"] for row in rows]),
+            (EXACT, lengths, [row["exact"] for row in rows]),
             ("Hartree-Fock", lengths, [row["hartree_fock"] for row in rows]),
         ],
     )
@@ -477,7 +491,7 @@ def _dissociation_curve(rows: Sequence[Mapping[str, Any]]) -> dict:
 
 def _energies_table(rows: Sequence[Mapping[str, Any]]) -> dict:
     return table_value(
-        ["bond length (angstrom)", "VQE (hartree)", "exact (hartree)", "error (hartree)", "iterations"],
+        ["bond length (angstrom)", "VQE (hartree)", f"{EXACT} (hartree)", "error (hartree)", "iterations"],
         [
             [row["bond_length"], row["energy"], row["exact"], row["energy"] - row["exact"], row["iterations"]]
             for row in rows
@@ -584,6 +598,13 @@ def run(params: VqeH2Params, ctx: FlowContext) -> dict[str, Any]:
                 hartree_fock_energy=problem.hartree_fock_energy,
             )
 
+        if not rows:
+            with ctx.step("check", "Check that the circuits fit the back end", shots=shots) as step:
+                # The circuits of the whole run differ in their angles only, and the last ones have the most shots.
+                trial = build_ansatz(ansatz, [_CHECK_ANGLE] * num_parameters(ansatz, depth), depth)
+                widths = [ctx.check_circuit(build_measurement_circuit(trial, group.basis), shots) for group in groups]
+                step.update(num_qubits=max(widths))
+
         evaluate = functools.partial(_measure_energies, ctx, problem, groups, ansatz, depth)
 
         # in a scan each bond length starts from the parameters the previous one ended at
@@ -614,7 +635,7 @@ def run(params: VqeH2Params, ctx: FlowContext) -> dict[str, Any]:
             ctx.output("dissociation_curve", _dissociation_curve(rows))
             ctx.output("energies", _energies_table(rows))
 
-    with ctx.step("analyse", "Compare with the exact energy") as step:
+    with ctx.step("analyse", "Compare with the exact energy in this basis") as step:
         last = rows[-1]
         circuit = build_measurement_circuit(build_ansatz(ansatz, parameters, depth), "Z" * NUM_QUBITS)
         worst = max(rows, key=lambda row: abs(row["energy"] - row["exact"]))
@@ -646,14 +667,14 @@ def run(params: VqeH2Params, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="vqe-h2",
-        version="1.0.0",
+        version="1.1.0",
         title="VQE for the hydrogen molecule",
         summary=(
             "Finds the ground-state energy of the hydrogen molecule on two qubits. The molecule's "
             "Hamiltonian is worked out from the distance between the nuclei, a parameterised circuit "
             "prepares a trial state, and a classical optimiser lowers the measured energy one iteration at "
-            "a time; the result is compared with the exact energy and with the Hartree-Fock energy the "
-            "search starts from. A scan repeats this over a range of distances and draws the curve along "
+            "a time; the result is compared with the exact energy in the same small basis (STO-3G) and with the "
+            "Hartree-Fock energy the search starts from. A scan repeats this over a range of distances and draws the curve along "
             "which the molecule comes apart."
         ),
         category="variational",
@@ -663,8 +684,11 @@ SPEC = register(
                 "energy_curve",
                 "Energy against iterations",
                 "series",
-                'The measured energy at each optimiser iteration ("VQE"), with the exact ground-state energy '
-                '("exact") and the Hartree-Fock energy ("Hartree-Fock") as constants. Only for a single bond length.',
+                'The measured energy at each optimiser iteration ("VQE"), with the exact ground-state energy in '
+                'this basis ("exact in STO-3G") and the Hartree-Fock energy ("Hartree-Fock") as constants, both '
+                'worked out without shots or device noise. With the "spsa" optimiser a measured value is the mean '
+                "of the two points it measured to either side of its current parameters, not a measurement at those "
+                "parameters. Only for a single bond length.",
             ),
             OutputSpec(
                 "final_energy",
@@ -675,43 +699,48 @@ SPEC = register(
             ),
             OutputSpec(
                 "exact_energy",
-                "Exact energy",
+                "Exact energy in this basis",
                 "scalar",
-                "The ground-state energy in this basis, found by diagonalising the Hamiltonian. Only for a "
-                "single bond length.",
+                "The ground-state energy in the STO-3G basis, found by diagonalising the Hamiltonian, without shots "
+                "or device noise. It is not the energy of the real molecule, which a larger basis comes closer to, "
+                "and not what a noisy device can be expected to reach. Only for a single bond length.",
             ),
             OutputSpec(
                 "error",
                 "Error",
                 "scalar",
-                "The final energy minus the exact energy. Only for a single bond length.",
+                "The final energy minus the exact energy in this basis: what the optimiser, the number of shots and "
+                "the noise of the device leave together. It can be negative by chance. Only for a single bond length.",
             ),
             OutputSpec(
                 "parameters",
                 "Final parameters",
                 "table",
-                "The trial circuit's parameters at the end of the optimisation. Only for a single bond length.",
+                'The trial circuit\'s parameters at which the final energy was measured. With the "cobyla" optimiser '
+                "these are the ones with the lowest measured energy of all iterations, not those of the last; with "
+                '"spsa" they are the ones it reached after its last step. Only for a single bond length.',
             ),
             OutputSpec(
                 "dissociation_curve",
                 "Energy against bond length",
                 "series",
-                'The final energy at each bond length ("VQE"), with the exact ("exact") and the Hartree-Fock '
-                '("Hartree-Fock") energies. Only for a scan.',
+                'The final energy at each bond length ("VQE"), with the exact energy in this basis ("exact in '
+                'STO-3G") and the Hartree-Fock energy ("Hartree-Fock"), both without shots or device noise. Only '
+                "for a scan.",
             ),
             OutputSpec(
                 "energies",
                 "Energies of the scan",
                 "table",
-                "For each bond length: the final energy, the exact energy, their difference, and the "
-                "optimiser iterations it took. Only for a scan.",
+                "For each bond length: the final energy, the exact energy in this basis, their difference, and "
+                "the optimiser iterations it took. Only for a scan.",
             ),
             OutputSpec(
                 "circuit",
                 "Circuit",
                 "circuit",
                 "The trial circuit at the final parameters (of the last bond length in a scan), measured in "
-                "the computational basis, as OpenQASM 3.",
+                f"the computational basis, as OpenQASM 3. {LOGICAL_CIRCUIT}",
             ),
         ),
         limits=LIMITS,

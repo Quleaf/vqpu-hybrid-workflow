@@ -6,7 +6,9 @@ full turn, from 0 up to 1. With ``t`` counting qubits the circuit measures an
 integer ``m`` between 0 and ``2**t - 1``, and ``m / 2**t`` is the estimate of the
 phase. A phase that is a multiple of ``1 / 2**t`` is measured exactly and with
 certainty. Any other phase is most often rounded to the nearest multiple, which
-is off by at most ``1 / 2**(t + 1)``, so every counting qubit halves the error.
+is off by at most ``1 / 2**(t + 1)``: without noise every counting qubit halves
+that bound. With noise the longer circuit of a larger register can cost more than
+the finer grid gains, and the error can grow.
 
 Bit order follows Qiskit throughout: the rightmost character of a measured
 bitstring is classical bit 0, which holds the least significant bit of ``m``, so
@@ -35,7 +37,13 @@ from .base import (
     AlgorithmSpec,
     describe_validation_error,
 )
-from .outputs import counts_value, scalar_value, series_value, circuit_value
+from .outputs import (
+    LOGICAL_CIRCUIT,
+    counts_value,
+    scalar_value,
+    series_value,
+    circuit_value,
+)
 from .registry import register
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -119,7 +127,7 @@ class QPEParams(pydantic.BaseModel):
         title="Counting qubits",
         description=(
             "Either one number of counting qubits t, or a range of them, which runs one circuit per "
-            "number and shows how the error shrinks as qubits are added. The estimate is a multiple of "
+            "number and shows how the error changes as qubits are added. The estimate is a multiple of "
             "1/2^t, and the circuit uses t qubits plus one."
         ),
         json_schema_extra=_one_of,
@@ -174,7 +182,7 @@ def kickback_angle(phase: float, power: int) -> float:
 
 
 def resolution(counting_qubits: int) -> float:
-    """``1 / 2 ** (t + 1)``: the largest error left when an ideal run rounds the phase to a multiple of ``1 / 2 ** t``."""
+    """``1 / 2 ** (t + 1)``: the largest error of rounding a phase to the nearest multiple of ``1 / 2 ** t``."""
     return 0.5**counting_qubits / 2
 
 
@@ -263,11 +271,12 @@ def analyse_counts(phase: float, counting_qubits: Sequence[int], counts: Sequenc
 
     Returns:
         ``{"counting_qubits", "outcomes", "estimates", "errors", "resolution", "largest_index",
-        "estimated_phase", "error"}``. For each circuit the outcome is the most frequent integer
+        "estimated_phase", "error", "winning_share"}``. For each circuit the outcome is the most frequent integer
         ``m`` (the smallest on a tie), the estimate is ``m / 2 ** t``, the error is the distance
         between the estimate and ``phase`` around the circle, and the resolution is
         ``1 / 2 ** (t + 1)``. ``estimated_phase`` and ``error`` are those of the circuit with the
-        most counting qubits, which is at ``largest_index``.
+        most counting qubits, which is at ``largest_index``, and ``winning_share`` is the fraction of
+        its shots that measured its outcome.
     """
     if len(counting_qubits) != len(counts) or not counting_qubits:
         raise ValueError("there must be one counts dictionary per number of counting qubits, and at least one")
@@ -275,6 +284,7 @@ def analyse_counts(phase: float, counting_qubits: Sequence[int], counts: Sequenc
     estimates = [outcome / 2**size for outcome, size in zip(outcomes, counting_qubits)]
     errors = [circular_distance(estimate, phase) for estimate in estimates]
     largest = max(range(len(counting_qubits)), key=lambda index: counting_qubits[index])
+    winning_shots = max(int(count) for count in counts[largest].values())
     return {
         "counting_qubits": [int(size) for size in counting_qubits],
         "outcomes": outcomes,
@@ -284,6 +294,7 @@ def analyse_counts(phase: float, counting_qubits: Sequence[int], counts: Sequenc
         "largest_index": largest,
         "estimated_phase": estimates[largest],
         "error": errors[largest],
+        "winning_share": winning_shots / sum(int(count) for count in counts[largest].values()),
     }
 
 
@@ -316,6 +327,7 @@ def run(params: QPEParams, ctx: FlowContext) -> dict[str, Any]:
         for counting_qubits in sizes:
             ctx.check_cancelled()
             circuits.append(build_circuit(phase, counting_qubits))
+        ctx.check_circuit(circuits[-1])  # the largest
         step.update(max_depth=max(int(circuit.depth()) for circuit in circuits))
 
     with ctx.step("run", "Run the circuits", kind="circuits"):
@@ -324,12 +336,17 @@ def run(params: QPEParams, ctx: FlowContext) -> dict[str, Any]:
     with ctx.step("analyse", "Estimate the phase from the counts") as step:
         analysis = analyse_counts(phase, sizes, all_counts)
         largest = analysis["largest_index"]
-        step.update(estimated_phase=analysis["estimated_phase"], error=analysis["error"])
+        step.update(
+            estimated_phase=analysis["estimated_phase"],
+            error=analysis["error"],
+            winning_share=analysis["winning_share"],
+        )
 
     return {
         "counts": counts_value(all_counts[largest]),
         "estimated_phase": scalar_value(analysis["estimated_phase"]),
         "error": scalar_value(analysis["error"]),
+        "winning_share": scalar_value(analysis["winning_share"]),
         "precision_curve": series_value(
             "Counting qubits",
             "Phase error",
@@ -345,13 +362,14 @@ def run(params: QPEParams, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="qpe",
-        version="1.0.0",
+        version="1.1.0",
         title="Quantum phase estimation",
         summary=(
             "Estimates the phase of the phase gate P(2*pi*phase) on its eigenstate |1>. Counting qubits "
             "pick up the phase of the gate applied 1, 2, 4, ... times, and an inverse quantum Fourier "
-            "transform turns those phases into the binary digits of the phase. Running a range of "
-            "counting-register sizes shows the error halving with every qubit added."
+            "transform turns those phases into the binary digits of the phase. Every counting qubit added "
+            "halves the bound on the error of a device without noise. On a noisy one the longer circuit can "
+            "make the error grow instead; running a range of counting-register sizes shows which of the two wins."
         ),
         category="phase",
         params_model=QPEParams,
@@ -377,13 +395,28 @@ SPEC = register(
                 "the circle, so that 0.99 and 0 are 0.01 apart.",
             ),
             OutputSpec(
+                "winning_share",
+                "Share of the winning outcome",
+                "scalar",
+                "The fraction of shots that measured the bitstring the estimate is read from, with the most "
+                "counting qubits. Without noise it is about 0.41 or more, and 1 when the phase is a multiple of "
+                "1 / 2^t. A share that is hardly above that of the other bitstrings means that the estimate is "
+                "noise, however small its error happens to be.",
+            ),
+            OutputSpec(
                 "precision_curve",
                 "Error against counting qubits",
                 "series",
-                'The error of the estimate ("measured") and the largest rounding error of an ideal run, '
-                '1 / 2^(t + 1) ("resolution"), for each number of counting qubits t that was run.',
+                'The error of the estimate ("measured"), and the largest error that rounding to a multiple of '
+                '1 / 2^t leaves on a device without noise, 1 / 2^(t + 1) ("resolution"), for each number of '
+                "counting qubits t that was run. The bound halves with every qubit; the measured error need not.",
             ),
-            OutputSpec("circuit", "Circuit", "circuit", "The circuit with the most counting qubits, as OpenQASM 3."),
+            OutputSpec(
+                "circuit",
+                "Circuit",
+                "circuit",
+                f"The circuit with the most counting qubits, as OpenQASM 3. {LOGICAL_CIRCUIT}",
+            ),
         ),
         limits=LIMITS,
         run=run,

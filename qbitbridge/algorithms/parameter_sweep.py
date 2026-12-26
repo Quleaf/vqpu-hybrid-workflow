@@ -30,7 +30,7 @@ from collections.abc import Mapping, Sequence
 import pydantic
 
 from .base import Limits, RunPlan, OutputSpec, ParamError, AlgorithmSpec
-from .outputs import table_value, series_value
+from .outputs import LOGICAL_CIRCUIT, table_value, series_value
 from .registry import register
 from .text_reader import read_bound, read_facts
 from .circuit_text import (
@@ -437,6 +437,18 @@ def plan(params: ParameterSweepParams) -> RunPlan:
     )
 
 
+def _inner_point(sweep: Sequence[SweepAxis]) -> int:
+    """The place in :func:`grid_points` of a point that is not at the ends of the swept ranges, if there is one.
+
+    Sweeps like to start and end at angles such as 0, where a gate does nothing and may be dropped
+    before the circuit runs. A point in between stands for the circuit in its full size.
+    """
+    place = 0
+    for axis in sweep:
+        place = place * axis.points + max(1, axis.points // 3)
+    return place
+
+
 def run(params: ParameterSweepParams, ctx: FlowContext) -> dict[str, Any]:
     """Read the circuit, set its parameters at every point of the grid, run it and collect the probability."""
     sweep, observe = list(params.sweep), params.observe
@@ -451,6 +463,7 @@ def run(params: ParameterSweepParams, ctx: FlowContext) -> dict[str, Any]:
         # the first circuit is written out here too, so one that cannot be shown is refused before anything runs
         bound = read_bound(params.circuit, points, check=ctx.check_cancelled)
         step.update(circuits=len(bound.circuits), depth=bound.shown["depth"])
+        ctx.check_circuit(bound.circuits[_inner_point(sweep)])
 
     with ctx.step("run", "Run the circuits", kind="circuits"):
         all_counts = ctx.execute(bound.circuits)
@@ -476,7 +489,7 @@ def run(params: ParameterSweepParams, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="parameter-sweep",
-        version="1.0.0",
+        version="1.0.1",
         title="Parameter sweep",
         summary=(
             "Runs your own parametrised OpenQASM 3 circuit over a grid of parameter values and reports "
@@ -507,7 +520,7 @@ SPEC = register(
                 "Circuit",
                 "circuit",
                 "The circuit at the first grid point, with its parameter values set, as OpenQASM 3. Its for loops "
-                "are written out when one of them uses its variable in an angle.",
+                f"are written out when one of them uses its variable in an angle. {LOGICAL_CIRCUIT}",
             ),
         ),
         limits=LIMITS,

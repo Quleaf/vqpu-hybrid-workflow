@@ -47,7 +47,7 @@ def assert_outputs_have_their_declared_shapes(spec, outputs) -> None:
 
 def test_spec():
     assert get_algorithm("bernstein-vazirani") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("bernstein-vazirani", "1.0.0", "oracle")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("bernstein-vazirani", "1.0.1", "oracle")
     assert SPEC.limits == Limits(max_qubits=20, max_circuits=1, max_iterations=0, max_parallel=1, max_run_seconds=600)
     assert [(output.key, output.type) for output in SPEC.outputs] == [
         ("counts", "counts"),

@@ -15,7 +15,22 @@ from collections.abc import Mapping, Sequence
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
 
-__all__ = ["circuit_value", "counts_value", "scalar_value", "series_value", "table_value", "text_value"]
+__all__ = [
+    "LOGICAL_CIRCUIT",
+    "circuit_value",
+    "counts_value",
+    "scalar_value",
+    "series_value",
+    "table_value",
+    "text_value",
+]
+
+# The end of the description of every ``circuit`` output. What an engine runs can have more qubits, other
+# gates and a different depth, and none of that is in the value.
+LOGICAL_CIRCUIT = (
+    "This is the logical circuit, as the template wrote it, before it is placed on the qubits of a device and "
+    "translated into the device's gates."
+)
 
 
 def _number(value: Any) -> int | float:

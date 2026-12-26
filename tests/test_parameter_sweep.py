@@ -172,7 +172,7 @@ def ideal_counts(circuit, shots, seed):
 
 def test_spec():
     assert get_algorithm("parameter-sweep") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("parameter-sweep", "1.0.0", "sweep")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("parameter-sweep", "1.0.1", "sweep")
     assert SPEC.limits == Limits(
         max_qubits=20, max_circuits=256, max_iterations=0, max_parallel=8, max_run_seconds=1800
     )
@@ -539,6 +539,17 @@ def test_grid_of_one_parameter():
         (0.5,),
         (1.0,),
     ]
+
+
+def test_the_inner_point_is_away_from_the_ends_of_every_range():
+    def inner(*points):
+        axes = [sweep.SweepAxis(name=f"p{n}", start=0, stop=1, points=count) for n, count in enumerate(points)]
+        return sweep.grid_points(axes)[sweep._inner_point(axes)]
+
+    for points in range(3, 40):
+        assert 0 < inner(points)[0] < 1
+        assert all(0 < value < 1 for value in inner(points, 3)) and all(0 < value < 1 for value in inner(3, points))
+    assert inner(2) == (1.0,) and inner(2, 3) == (1.0, 0.5)  # two values are both ends
 
 
 def test_grid_of_two_parameters_has_the_first_outermost():

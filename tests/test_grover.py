@@ -78,7 +78,7 @@ def ideal_counts(num_qubits: int, marked: list[str], shots: int):
 
 def test_spec():
     assert get_algorithm("grover") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("grover", "1.0.0", "search")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("grover", "1.1.0", "search")
     assert SPEC.limits == Limits(max_qubits=14, max_circuits=32, max_iterations=0, max_parallel=8, max_run_seconds=900)
     assert [(output.key, output.type) for output in SPEC.outputs] == [
         ("success_curve", "series"),
@@ -87,6 +87,14 @@ def test_spec():
         ("success_probability", "scalar"),
         ("circuit", "circuit"),
     ]
+
+
+def test_descriptions_say_what_is_theory_and_what_was_picked_after_the_fact():
+    described = {output.key: output.description for output in SPEC.outputs}
+    assert '"noiseless theory"' in described["success_curve"]
+    assert "ideal" not in SPEC.summary + " ".join(described.values())
+    assert "highest of the measured values" in described["success_probability"]
+    assert "logical circuit" in described["circuit"]
 
 
 def test_parameter_schema_drives_a_form():
@@ -374,7 +382,7 @@ def test_run_optimal_executes_one_circuit(recorder):
     assert outputs["counts"]["counts"]["1011"] == 961 and outputs["counts"]["shots"] == 1000
     curve = outputs["success_curve"]
     assert (curve["x_label"], curve["y_label"]) == ("Grover iterations", "Success probability")
-    assert [series["name"] for series in curve["series"]] == ["measured", "ideal"]
+    assert [series["name"] for series in curve["series"]] == ["measured", "noiseless theory"]
     assert curve["series"][0] == {"name": "measured", "x": [3], "y": [0.961]}
     assert curve["series"][1]["y"] == pytest.approx([0.9613189697265625])
     assert outputs["circuit"]["num_qubits"] == 4

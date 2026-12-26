@@ -486,6 +486,47 @@ def test_a_context_that_is_bound_again_starts_a_new_budget(clock):
         clock.now += 100
 
 
+# --- will it fit? --------------------------------------------------------------------------------------
+
+
+class TooLarge(Exception):
+    """What a device hook raises for a circuit it does not accept."""
+
+
+def test_check_circuit_calls_the_hook_with_the_circuit_and_the_shots_and_runs_nothing():
+    seen = []
+
+    def hook(circuit, shots):
+        seen.append((circuit.name, shots))
+        return QuantumCircuit(circuit.num_qubits + 5, 1), None  # placing it took five more qubits
+
+    ctx = FlowContext(BackendSpec(prepare=hook), shots=10, limits=limits())
+    with fake_engine() as engine:
+        assert ctx.check_circuit(named_circuit("c0"), shots=40) == 6
+        assert ctx.check_circuit(named_circuit("c1")) == 6
+    assert seen == [("c0", 40), ("c1", 10)]
+    assert engine.specs == [] and ctx.usage["circuits"] == 0
+
+
+def test_check_circuit_lets_the_exception_of_the_hook_through_unchanged():
+    refusal = TooLarge("28 qubits are too many for this device")
+
+    def hook(circuit, shots):
+        raise refusal
+
+    with pytest.raises(TooLarge) as caught:
+        FlowContext(BackendSpec(prepare=hook), shots=10).check_circuit(named_circuit("c0"))
+    assert caught.value is refusal
+
+
+def test_check_circuit_without_a_hook_holds_the_circuit_against_the_limits():
+    assert FlowContext(BackendSpec(), shots=10).check_circuit(QuantumCircuit(30)) == 30
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits())
+    assert ctx.check_circuit(QuantumCircuit(8)) == 8
+    with pytest.raises(LimitExceeded, match="this run needs 9 qubits; the limit is 8"):
+        ctx.check_circuit(QuantumCircuit(9))
+
+
 # --- execute, continued -------------------------------------------------------------------------------
 
 

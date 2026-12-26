@@ -36,11 +36,12 @@ The templates that ship with QBitBridge are:
    * - ``grover``
      - search
      - Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
-       success probability with the ideal curve.
+       success probability with what theory gives for a device without noise.
    * - ``qpe``
      - phase
      - Estimates the phase of a phase gate; runs one size of counting register or a range of them and
-       shows the error shrinking as counting qubits are added.
+       shows how the error changes as counting qubits are added. Without noise its bound halves with
+       every qubit; on a noisy device it can grow.
    * - ``parameter-sweep``
      - sweep
      - Runs a circuit of your own, written in OpenQASM 3, over a grid of values of one or two of its
@@ -48,12 +49,13 @@ The templates that ship with QBitBridge are:
    * - ``qaoa-maxcut``
      - variational
      - Splits the nodes of a graph into two sides so that as many edges as possible cross: a layered
-       circuit is tuned by a classical optimiser, then sampled, and the best cut is compared with the
-       true maximum.
+       circuit is tuned by a classical optimiser, then sampled, and the average cut is compared with the
+       true maximum and with random guessing.
    * - ``vqe-h2``
      - variational
      - Finds the ground-state energy of the hydrogen molecule on two qubits, at one bond length or
-       along a scan of them, and compares it with the exact and the Hartree-Fock energies.
+       along a scan of them, and compares it with the exact energy in the same small basis (STO-3G) and
+       with the Hartree-Fock energy.
 
 .. note::
 
@@ -93,9 +95,16 @@ named by ``--out`` or to standard output:
    }
 
 ``outputs`` has one value per output the template declares (see `Output types`_), ``usage`` counts
-what the run executed, and ``engine`` names what ran it: the engine, its version, device and
-precision, and, from the process that ran the circuits, ``qiskit_version`` and ``batch_job_id`` (the
-Slurm job that process was in, ``null`` outside one). No host name is written.
+what the run executed, and ``engine`` names what ran it: the engine, its version, and the device,
+precision and simulation method its circuits ran with, and, from the process that ran them,
+``qiskit_version`` and ``batch_job_id`` (the Slurm job that process was in, ``null`` outside one). No
+host name is written. ``reported_by_engine`` says whether the device and the method are the engine's
+own words or, where it does not say, what was asked for (see :ref:`algorithms_engines`).
+
+``engine_seconds`` is the time of all engine calls added up. It includes what an engine does before it
+simulates, such as starting a process or setting up a device, once for every batch of circuits, and
+batches that ran side by side each count in full. It can be more than the time the run took, and it
+does not say how fast an engine simulates.
 
 The options of ``run`` are:
 
@@ -189,7 +198,27 @@ The text is checked before it becomes a circuit:
 * it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
   at most 20 000 operations once its gate definitions are expanded and its ``for`` loops unrolled.
   Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
-  loops are not supported, and ``pow`` applies to gates of at most 8 qubits.
+  loops are not supported, and ``pow`` applies to gates of at most 8 qubits;
+* no angle has more than 100 terms (names and numbers) once the gate definitions are expanded. A
+  definition that passes ``a + a / 3`` on to another one doubles the angle, so a chain of seven such
+  definitions is already over the limit. A part of an angle made of numbers alone counts as one term.
+
+These bounds are worked out from the text before anything is built, and a text that breaks one is
+refused with a sentence that says which. They cannot foresee everything: some angles of a dozen terms
+take the symbol algebra underneath Qiskit minutes to simplify. Therefore the text is read, and the
+parameters are set at every point of the grid, in a separate process
+(``qbitbridge.algorithms.text_reader``), which the operating system stops after 30 seconds of reading
+or 60 seconds of setting the parameters, and which may use 2 GB of memory. The time it takes that
+process to start does not count. It gets the text on its standard input and none of the environment of
+the process that started it except how to find libraries, and it answers with circuits in which every
+angle is a number. The process that runs the template never holds a user's expression, so no text can
+keep its other threads waiting.
+
+A ``for`` loop that uses its variable in an angle is written out before it runs; other loops are kept.
+
+Each of the two requests, one for the plan and one for the run, costs about half a second for
+starting Python and importing Qiskit, plus the time it takes to read the text (about four seconds for
+the longest one allowed). The facts the plan needs are remembered for the last few texts.
 
 Reading OpenQASM 3 needs the ``qiskit-qasm3-import`` and ``openqasm3`` packages. The ``sim`` extra
 installs both, at the versions the template is tested with.
@@ -243,11 +272,14 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
      - The ``Limits`` in effect. ``None`` means the template's own.
    * - ``usage``
      - ``{"circuits", "shots", "engine_seconds"}``, kept up to date while the run executes circuits.
+       ``engine_seconds`` adds up all engine calls, their start-up included.
 
 Two more attributes are filled in by the run and are not constructor arguments: ``ctx.flow_run_id``
 is the id of the Prefect flow run, as a string, from the moment the flow starts (``None`` before),
-and ``ctx.engine_info`` says which engine ran the circuits and in which version, together with the
-Qiskit version and the batch job id of the process that ran the latest batch.
+and ``ctx.engine_info`` says which engine ran the circuits and in which version, on which device, with
+which method and in which precision, together with the Qiskit version and the batch job id of the
+process that ran the latest batch. Circuits of one run may run differently: an engine can pick a method
+for each. Device, method and precision then name everything that occurred, joined by ``+``.
 
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
@@ -274,6 +306,24 @@ What a cancellation does to a run's batches depends on how far each one has got:
 The results of batches that start or finish after the cancellation are discarded: they are not
 returned and not counted in ``usage``. Stopping the compute itself means stopping the workers, which
 is up to the owner of the cluster.
+
+The time budget
+---------------
+
+``limits.max_run_seconds`` is counted from the moment the first circuit of the run starts to compute.
+Waiting for the first worker, which on a busy cluster can take hours, does not use any of it; what
+comes after that moment does, a later wait for a worker included. When the budget ends while circuits
+are out or still to be submitted, the run raises ``LimitExceeded``: it stops waiting, asks the batches
+that are out to cancel, and submits no more. As after a cancellation, a batch that is computing runs to
+its end unless its worker is stopped. The budget is not looked at once the last circuit has returned,
+so a run whose results are in is never failed for being late.
+
+How the start is learned depends on the task runner. Prefect's own runners can tell whether a batch is
+running. A Dask future cannot: it looks the same whether its task is queued or computing. There, the
+circuit task writes an event to Dask's event log as it starts, which the scheduler passes on to the
+driver. Every batch also reports with its result how long it was at work, which gives the start in
+hindsight where neither is available. All of it is put on the driver's clock, so the clocks of different
+hosts are never compared.
 
 .. _algorithms_engines:
 
@@ -302,6 +352,15 @@ devices that ran are listed; setting the environment variable ``QBB_QSIMADV_DEVI
 
    result = run_circuits(BackendSpec(engine="aer", seed=7), [circuit], shots=1024)
    print(result.counts[0], result.seconds, result.engine_version)
+
+``result.device``, ``result.precision`` and ``result.metadata["method"]`` say what ran, which can differ
+from what the spec asked for. Aer, for example, runs a Clifford circuit on ``automatic`` with its
+stabilizer method, which has no GPU version, whatever device was asked for. The device and the method
+are read from what the engine reports about each circuit, and the precision from the options its back
+end ran with.
+Circuits that ran differently are all named, joined by ``+`` in alphabetical order, as in
+``"stabilizer+statevector"``. An engine that does not report them leaves what was asked for, and then
+``result.metadata["reported_by_engine"]`` is ``False``.
 
 Every key of ``result.counts[i]`` is one bitstring with a character per classical bit of circuit
 ``i``, the rightmost being classical bit 0, without spaces between classical registers. That holds
@@ -384,7 +443,9 @@ and every value is JSON-serialisable:
    * - ``text``
      - ``{"text": str}``
    * - ``circuit``
-     - ``{"qasm3": str, "num_qubits": int, "depth": int}``
+     - ``{"qasm3": str, "num_qubits": int, "depth": int}``. For every template this is the logical
+       circuit, before it is placed on the qubits of a device and translated into the device's gates;
+       what an engine ran can be wider and deeper.
 
 ``qbitbridge.algorithms.outputs`` has a constructor for each type (``counts_value``,
 ``series_value``, ``table_value``, ``scalar_value``, ``text_value``, ``circuit_value``), and
@@ -410,9 +471,25 @@ table after every bond length, so the progress can be watched while a run is und
 * **The final point.** The values an optimiser collects on the way are not a fair estimate of where
   it ends up, so the final parameters are measured once more, with four times the shots of an
   iteration (at most 1,000,000): the ``sample`` step of ``qaoa-maxcut`` and the ``measure`` step of
-  ``vqe-h2``. The reported cut and energy come from that measurement.
+  ``vqe-h2``. The reported cut and energy come from that measurement. With ``"cobyla"`` the final
+  parameters are the ones with the best measured value of all iterations, with ``"spsa"`` the ones after
+  its last step.
+* **Reading the curves.** With ``"spsa"`` the value of an iteration is the mean of the two points it
+  measured to either side of its current parameters, not a measurement at those parameters.
+* **Checked before the first iteration.** The ``check`` step prepares one circuit as the back end will
+  (see ``ctx.check_circuit`` below) with the shots of the final measurement, the most of the whole run.
+  A circuit that gets too wide when it is placed on a device, or would run too long, is refused there and
+  not after the optimisation.
+* **What the cut is worth.** On a small graph, thousands of random bitstrings contain a maximum cut
+  too, so the best cut alone does not show that the optimisation worked. The average does:
+  ``approximation_ratio`` stands next to ``random_guess_ratio``, what tossing a coin for every node
+  gives on average.
+* **What the energy is compared with.** ``exact in STO-3G`` is the lowest eigenvalue of the
+  Hamiltonian, worked out without shots or device noise. It is exact for this small basis, not for the
+  real molecule.
 * **Outputs that depend on the run.** ``qaoa-maxcut`` finds the true maximum cut by trying every split
-  for graphs of up to 16 nodes; beyond that ``approximation_ratio`` is left out. ``vqe-h2`` returns
+  for graphs of up to 16 nodes; beyond that ``approximation_ratio`` and ``random_guess_ratio`` are left
+  out. ``vqe-h2`` returns
   ``energy_curve``, ``final_energy``, ``exact_energy``, ``error`` and ``parameters`` for one bond
   length, and ``dissociation_curve`` and ``energies`` for a scan.
 * **Limits.** ``max_iterations`` bounds one optimisation. A scan of ``vqe-h2`` runs one optimisation per
@@ -467,6 +544,7 @@ runs circuits with ``ctx.execute`` and returns one value per declared output:
    def run(params: MyParams, ctx: FlowContext) -> dict:
        with ctx.step("build", "Build the circuits", num_qubits=params.num_qubits) as step:
            circuits = [build_circuit(params, point) for point in points(params)]
+           ctx.check_circuit(circuits[-1])           # the largest one: does it fit?
            step.update(circuits=len(circuits))
 
        with ctx.step("run", "Run the circuits", kind="circuits"):
@@ -486,6 +564,13 @@ date. A template that loops, such as a variational algorithm, uses one step per 
 ``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``;
 ``qaoa_maxcut.py`` and ``vqe_h2.py`` do this with the optimisers of ``optimizers.py``.
 
+``ctx.check_circuit(circuit, shots)`` makes sure that a circuit can run before anything is submitted. When
+the back end has a ``prepare`` hook, it calls the hook as a worker will and lets its exception through:
+placing a circuit on a device can make it wider than ``plan`` knows. Nothing is simulated. Call it
+once with the largest circuit and the largest number of shots of the run; for a template that loops this
+is the final measurement, checked before the first iteration. Choose angles at which no gate can be
+dropped, so not 0.
+
 **A spec.** The module ends by registering its description:
 
 .. code-block:: python
@@ -493,7 +578,7 @@ date. A template that loops, such as a variational algorithm, uses one step per 
    SPEC = register(
        AlgorithmSpec(
            id="my-algorithm",                # kebab-case, never changes
-           version="1.0.0",                  # bump on any change to parameters or outputs
+           version="1.0.0",                  # minor: an output or a series was added or renamed
            title="My algorithm",
            summary="One paragraph on what it does and what the user sees.",
            category="oracle",                # oracle, search, phase, variational or sweep
@@ -530,6 +615,9 @@ engine with a stand-in that returns the counts a test gives it and records the c
        assert outputs["recovered"]["value"] == "1011"
        assert engine.circuits[0].num_qubits == 5
 
+``fake_engine(..., reports={"method": "stabilizer", "device": "CPU"})`` makes it say how it ran a circuit, as
+Aer does.
+
 Test the circuits by their structure (which qubits a gate acts on, how many gates of each kind), the
 analysis with hand-written counts, and a whole run with the stand-in engine. Tests that execute a
 circuit on a real engine are marked ``sim``; they take the engine and device from the environment
@@ -551,6 +639,10 @@ Checklist
 * ``plan`` is exact about qubits, an upper bound on circuits, and builds no circuit.
 * The builder and analysis functions run without Prefect and without a simulator.
 * ``run`` wraps its stages in ``ctx.step`` and runs every circuit through ``ctx.execute``.
+* ``run`` calls ``ctx.check_circuit`` for its largest circuit, at its largest number of shots, before the
+  first ``ctx.execute``.
+* Every description says what a number is and is not: measured or worked out, with or without noise, and
+  picked from how many. A ``circuit`` output ends with ``outputs.LOGICAL_CIRCUIT``.
 * Every declared output is returned in the shape of its type; numbers are plain ``int`` or ``float``.
 * The module is listed in ``_BUILTIN_MODULES`` and in the table at the top of this page.
 * The tests cover parameters, plan, circuit structure, analysis, a run on the stand-in engine, and,

@@ -29,7 +29,13 @@ from .base import (
     AlgorithmSpec,
     describe_validation_error,
 )
-from .outputs import counts_value, scalar_value, series_value, circuit_value
+from .outputs import (
+    LOGICAL_CIRCUIT,
+    counts_value,
+    scalar_value,
+    series_value,
+    circuit_value,
+)
 from .registry import register
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -187,7 +193,7 @@ def rotation_angle(num_qubits: int, num_marked: int) -> float:
 
 
 def ideal_success_probability(num_qubits: int, num_marked: int, iterations: int) -> float:
-    """The probability of measuring a marked state after ``iterations`` iterations on an ideal machine."""
+    """The probability of measuring a marked state after ``iterations`` iterations, in theory and without noise."""
     return math.sin((2 * iterations + 1) * rotation_angle(num_qubits, num_marked)) ** 2
 
 
@@ -283,7 +289,7 @@ def success_fraction(counts: Mapping[str, int], marked: Sequence[str]) -> float:
 def analyse_counts(
     num_qubits: int, marked: Sequence[str], iterations: Sequence[int], counts: Sequence[Mapping[str, int]]
 ) -> dict[str, Any]:
-    """Compare the measured success probabilities with the ideal ones and pick the best iteration count.
+    """Compare the measured success probabilities with noiseless theory and pick the best iteration count.
 
     Args:
         num_qubits: the width of the search.
@@ -293,7 +299,8 @@ def analyse_counts(
 
     Returns:
         ``{"iterations", "measured", "ideal", "best_index", "best_iterations", "success_probability"}``.
-        The best count is the one with the highest measured success probability; the smallest on a tie.
+        ``ideal`` is noiseless theory, not a measurement. The best count is the one with the highest
+        measured success probability; the smallest on a tie.
     """
     if len(iterations) != len(counts) or not iterations:
         raise ValueError("there must be one counts dictionary per iteration count, and at least one")
@@ -323,7 +330,7 @@ def plan(params: GroverParams) -> RunPlan:
 
 
 def run(params: GroverParams, ctx: FlowContext) -> dict[str, Any]:
-    """Build one circuit per iteration count, run them in parallel, and compare with the ideal curve."""
+    """Build one circuit per iteration count, run them in parallel, and compare with noiseless theory."""
     num_qubits, marked = params.num_qubits, list(params.marked)
     counts_per_circuit = iteration_counts(params)
 
@@ -337,12 +344,13 @@ def run(params: GroverParams, ctx: FlowContext) -> dict[str, Any]:
         for iterations in counts_per_circuit:
             ctx.check_cancelled()
             circuits.append(build_circuit(num_qubits, marked, iterations))
+        ctx.check_circuit(circuits[-1])  # the one with the most iterations, so the longest
         step.update(max_depth=max(int(circuit.depth()) for circuit in circuits))
 
     with ctx.step("run", "Run the circuits", kind="circuits"):
         all_counts = ctx.execute(circuits)
 
-    with ctx.step("analyse", "Compare with the ideal success probability") as step:
+    with ctx.step("analyse", "Compare with noiseless theory") as step:
         analysis = analyse_counts(num_qubits, marked, counts_per_circuit, all_counts)
         best = analysis["best_index"]
         step.update(
@@ -356,7 +364,7 @@ def run(params: GroverParams, ctx: FlowContext) -> dict[str, Any]:
             "Success probability",
             [
                 ("measured", analysis["iterations"], analysis["measured"]),
-                ("ideal", analysis["iterations"], analysis["ideal"]),
+                ("noiseless theory", analysis["iterations"], analysis["ideal"]),
             ],
         ),
         "counts": counts_value(all_counts[best]),
@@ -369,13 +377,13 @@ def run(params: GroverParams, ctx: FlowContext) -> dict[str, Any]:
 SPEC = register(
     AlgorithmSpec(
         id="grover",
-        version="1.0.0",
+        version="1.1.0",
         title="Grover search",
         summary=(
             "Searches all bitstrings of a given length for the marked ones. Each Grover iteration applies a "
             "phase oracle and a diffuser, and raises the chance of measuring a marked state until it peaks "
             "after about the square root of the search-space size; running a range of iteration counts "
-            "shows that rise and fall against the ideal curve."
+            "shows that rise and fall against the curve theory gives for a device without noise."
         ),
         category="search",
         params_model=GroverParams,
@@ -384,8 +392,8 @@ SPEC = register(
                 "success_curve",
                 "Success probability against iterations",
                 "series",
-                'The fraction of shots that measured a marked state ("measured") and the ideal value '
-                '("ideal"), for each iteration count that was run.',
+                'The fraction of shots that measured a marked state ("measured"), and the probability theory '
+                'gives for a device without noise ("noiseless theory"), for each iteration count that was run.',
             ),
             OutputSpec(
                 "counts",
@@ -397,15 +405,23 @@ SPEC = register(
                 "best_iterations",
                 "Best iteration count",
                 "scalar",
-                "The iteration count with the highest measured success probability.",
+                "The iteration count with the highest measured success probability among those that were run. "
+                "Counts whose probabilities are closer than the shot noise can trade places from run to run.",
             ),
             OutputSpec(
                 "success_probability",
                 "Success probability",
                 "scalar",
-                "The fraction of shots that measured a marked state at the best iteration count.",
+                "The fraction of shots that measured a marked state at the best iteration count. For a range of "
+                "iteration counts this is the highest of the measured values, picked after the fact, and so "
+                "slightly higher on average than another run at the same count would give.",
             ),
-            OutputSpec("circuit", "Circuit", "circuit", "The circuit at the best iteration count, as OpenQASM 3."),
+            OutputSpec(
+                "circuit",
+                "Circuit",
+                "circuit",
+                f"The circuit at the best iteration count, as OpenQASM 3. {LOGICAL_CIRCUIT}",
+            ),
         ),
         limits=LIMITS,
         run=run,

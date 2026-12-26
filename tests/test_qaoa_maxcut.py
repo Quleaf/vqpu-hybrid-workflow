@@ -121,7 +121,7 @@ def one_layer_engine(edges, best: str):
 
 def test_spec():
     assert get_algorithm("qaoa-maxcut") is SPEC
-    assert (SPEC.id, SPEC.version, SPEC.category) == ("qaoa-maxcut", "1.0.0", "variational")
+    assert (SPEC.id, SPEC.version, SPEC.category) == ("qaoa-maxcut", "1.1.0", "variational")
     assert SPEC.limits == Limits(
         max_qubits=20, max_circuits=2000, max_iterations=200, max_parallel=4, max_run_seconds=3600
     )
@@ -130,12 +130,33 @@ def test_spec():
         ("best_cut", "text"),
         ("cut_value", "scalar"),
         ("approximation_ratio", "scalar"),
+        ("random_guess_ratio", "scalar"),
         ("counts", "counts"),
         ("angles", "table"),
         ("circuit", "circuit"),
     ]
     assert SPEC.title and SPEC.summary
     assert all(output.title and output.description for output in SPEC.outputs)
+
+
+def test_descriptions_say_what_a_good_looking_number_does_not_show():
+    described = {output.key: output.description for output in SPEC.outputs}
+    assert "random guesses contain a maximum cut" in described["best_cut"]
+    assert "four times the shots" in described["best_cut"] and "four times the shots" in described["counts"]
+    assert "above the ratio of random guessing" in described["approximation_ratio"]
+    assert "mean of the two points" in described["cost_curve"]
+    assert "best measured value of all iterations, not those of the last" in described["angles"]
+    assert "logical circuit" in described["circuit"]
+
+
+def test_the_ratio_of_random_guessing_is_the_average_over_every_split():
+    for graph in (RING_4, STAR_4, {"kind": "complete", "nodes": 5}):
+        parsed = params_of(graph=graph).graph
+        edges = qaoa.graph_edges(parsed)
+        maximum, _ = qaoa.maximum_cut(parsed.nodes, edges)
+        every_split = [qaoa.cut_value(format(index, f"0{parsed.nodes}b"), edges) for index in range(2**parsed.nodes)]
+        average = sum(every_split) / len(every_split)
+        assert qaoa.random_guess_ratio(len(edges), maximum) == pytest.approx(average / maximum)
 
 
 def test_parameter_schema_drives_a_form():
@@ -684,11 +705,11 @@ def test_run_on_a_ring_produces_every_output(recorder):
     assert curve["y"][0] == pytest.approx(2.0 + math.sin(1.0) ** 2, abs=2e-3)  # the starting angles
     assert max(curve["y"]) > 2.95
 
-    # the steps: build, one per iteration, the final sample, the analysis
+    # the steps: build, the check of the largest circuit, one per iteration, the final sample, the analysis
     assert recorder.steps == (
-        [(1, "build", "classical", "completed")]
-        + [(seq, "iteration", "circuits", "completed") for seq in range(2, iterations + 2)]
-        + [(iterations + 2, "sample", "circuits", "completed"), (iterations + 3, "analyse", "classical", "completed")]
+        [(1, "build", "classical", "completed"), (2, "check", "classical", "completed")]
+        + [(seq, "iteration", "circuits", "completed") for seq in range(3, iterations + 3)]
+        + [(iterations + 3, "sample", "circuits", "completed"), (iterations + 4, "analyse", "classical", "completed")]
     )
     build_finished = recorder.named("step_finished")[0]
     assert build_finished[3] == {"nodes": 4, "layers": 1, "edges": 4, "maximum_cut": 4}
@@ -707,6 +728,7 @@ def test_run_on_a_ring_produces_every_output(recorder):
     assert outputs["counts"]["shots"] == 4000
     assert outputs["counts"]["counts"]["0101"] == round(4000 * final_cut / 4)
     assert outputs["approximation_ratio"] == {"value": pytest.approx(final_cut / 4, abs=1e-3), "unit": None}
+    assert outputs["random_guess_ratio"] == {"value": 0.5, "unit": None}  # 2 of the 4 edges on average
     assert outputs["cut_value"] == {"value": 4, "unit": "edges"}
     assert outputs["best_cut"]["text"].startswith("0101 cuts 4 of the 4 edges; it was measured in ")
     assert "rightmost character is node 0" in outputs["best_cut"]["text"]
@@ -723,15 +745,15 @@ def test_run_with_spsa_sends_both_circuits_of_an_iteration_in_one_call(recorder)
         outputs = SPEC.run(params_of(graph=RING_4, optimizer="spsa", max_iterations=7, seed=2), ctx)
 
     assert_outputs_have_their_declared_shapes(SPEC, outputs)
-    assert [step[1] for step in recorder.steps] == ["build"] + ["iteration"] * 7 + ["sample", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["build", "check"] + ["iteration"] * 7 + ["sample", "analyse"]
     assert len(engine.circuits) == 2 * 7 + 1 and ctx.usage["circuits"] == 15
     finished = {event[1]: event[3] for event in recorder.named("step_finished")}
-    for seq in range(2, 9):
+    for seq in range(3, 10):
         detail = finished[seq]
         assert (detail["circuits_total"], detail["circuits_done"]) == (2, 2)  # one execute call, two circuits
-        assert detail["iteration"] == seq - 1
+        assert detail["iteration"] == seq - 2
         # the iteration's value is the mean of its two circuits
-        first, second = engine.circuits[2 * (seq - 2) : 2 * (seq - 1)]
+        first, second = engine.circuits[2 * (seq - 3) : 2 * (seq - 2)]
         mean = sum(one_layer_cut(edges, *[a[0] for a in angles_of(c)]) for c in (first, second)) / 2
         assert detail["objective"] == pytest.approx(mean, abs=4 / 500)  # the stand-in rounds to whole shots
     assert outputs["best_cut"]["text"].startswith("1010 ")
@@ -757,7 +779,7 @@ def test_run_on_a_graph_too_large_to_check_leaves_the_maximum_out(recorder):
     with fake_engine() as engine:  # every shot on all zeros
         outputs = SPEC.run(params_of(graph={"kind": "ring", "nodes": 17}, layers=2, max_iterations=3), ctx)
 
-    assert_outputs_have_their_declared_shapes(SPEC, outputs, missing=("approximation_ratio",))
+    assert_outputs_have_their_declared_shapes(SPEC, outputs, missing=("approximation_ratio", "random_guess_ratio"))
     assert [series["name"] for series in outputs["cost_curve"]["series"]] == ["expected cut"]
     assert outputs["cut_value"]["value"] == 0
     assert len(outputs["angles"]["rows"]) == 2
@@ -786,7 +808,10 @@ def test_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):
     assert list(outputs) == [output.key for output in SPEC.outputs]
     assert recorder.outputs == outputs
     iterations = len(outputs["cost_curve"]["series"][0]["y"])
-    assert [step[1] for step in recorder.steps] == ["build"] + ["iteration"] * iterations + ["sample", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["build", "check"] + ["iteration"] * iterations + [
+        "sample",
+        "analyse",
+    ]
     # every circuit of the run got its own simulator seed
     assert [seed for call in engine.calls for seed in call.seeds] == list(range(40, 40 + iterations + 1))
     # the curve was published once per iteration and once more at the end
@@ -815,9 +840,10 @@ def test_run_algorithm_reports_a_run_cancelled_mid_loop_as_cancelled(prefect_har
     assert len(engine.circuits) == 3
     assert recorder.steps == [
         (1, "build", "classical", "completed"),
-        (2, "iteration", "circuits", "completed"),
+        (2, "check", "classical", "completed"),
         (3, "iteration", "circuits", "completed"),
-        (4, "iteration", "circuits", "cancelled"),
+        (4, "iteration", "circuits", "completed"),
+        (5, "iteration", "circuits", "cancelled"),
     ]
     assert set(recorder.outputs) == {"cost_curve"}  # what was published before the cancellation, and no result
 
@@ -837,9 +863,9 @@ def test_command_line_runs_the_template_and_shows_each_iteration(prefect_harness
     assert_outputs_have_their_declared_shapes(SPEC, result["outputs"])
     iterations = len(result["outputs"]["cost_curve"]["series"][0]["y"])
     assert result["usage"]["circuits"] == iterations + 1
-    assert "step 1 [build]" in captured.err and f"step {iterations + 3} [analyse]" in captured.err
+    assert "step 1 [build]" in captured.err and f"step {iterations + 4} [analyse]" in captured.err
     for number in range(1, iterations + 1):
-        assert f"step {number + 1} [iteration] Optimiser iteration {number}: started (circuits)" in captured.err
+        assert f"step {number + 2} [iteration] Optimiser iteration {number}: started (circuits)" in captured.err
     assert "objective=" in captured.err
 
     assert cli.main(["run", "qaoa-maxcut", "--params", '{"graph": {"nodes": 3, "edges": [[0, 0]]}}']) == 2
@@ -948,7 +974,10 @@ def test_ring_reaches_the_one_layer_optimum_with_cobyla(prefect_harness, sim_spe
     assert outputs["counts"]["shots"] == final_shots(SIM_SHOTS) == 4 * SIM_SHOTS
     (row,) = outputs["angles"]["rows"]
     assert row[0] == 1 and row[1] * row[2] < 0  # gamma and beta of opposite signs
-    assert [step[1] for step in recorder.steps] == ["build"] + ["iteration"] * iterations + ["sample", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["build", "check"] + ["iteration"] * iterations + [
+        "sample",
+        "analyse",
+    ]
     assert all(step[3] == "completed" for step in recorder.steps)
     assert ctx.usage["circuits"] == iterations + 1
     assert ctx.usage["shots"] == iterations * SIM_SHOTS + 4 * SIM_SHOTS
@@ -1005,7 +1034,7 @@ def test_spsa_improves_on_its_starting_value(prefect_harness, sim_spec, recorder
     assert final > 2.85
     assert np.mean(curve[-10:]) > np.mean(curve[:5])
     assert ctx.usage["circuits"] == 2 * 60 + 1
-    assert [step[1] for step in recorder.steps] == ["build"] + ["iteration"] * 60 + ["sample", "analyse"]
+    assert [step[1] for step in recorder.steps] == ["build", "check"] + ["iteration"] * 60 + ["sample", "analyse"]
 
 
 @pytest.mark.sim
