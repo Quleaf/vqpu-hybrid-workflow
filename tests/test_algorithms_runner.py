@@ -344,6 +344,76 @@ def test_a_run_that_ends_with_its_budget_spent_is_a_result(prefect_harness, reco
     assert [step[3] for step in recorder.steps] == ["completed"] * 3
 
 
+@pytest.fixture
+def prefect_lost_at_the_end(prefect_harness, monkeypatch):
+    """Prefect answers until the run is over; the last state of the flow run cannot be sent to it."""
+    from prefect import flow_engine
+
+    propose = flow_engine.propose_state_sync
+
+    def lost(client, state, **kwargs):
+        if state.is_final():
+            raise ConnectionError("all connection attempts failed")
+        return propose(client, state, **kwargs)
+
+    monkeypatch.setattr(flow_engine, "propose_state_sync", lost)
+
+
+def test_a_result_is_returned_when_prefect_is_lost_at_the_end(prefect_lost_at_the_end, recorder, caplog):
+    ctx = context(recorder)
+    with fake_engine() as engine:
+        outputs = run_algorithm("probe", {"copies": 2}, ctx)
+    assert outputs == {"total": {"value": 20, "unit": "shots"}, "note": {"text": "2 circuits"}} == recorder.outputs
+    assert len(engine.calls) == 2 and ctx.usage["circuits"] == 2
+    (warning,) = [record for record in caplog.records if record.name == "qbitbridge.algorithms"]
+    assert warning.levelname == "WARNING"
+    message = warning.getMessage()
+    assert "probe" in message and ctx.flow_run_id in message
+    assert "ConnectionError: all connection attempts failed" in message
+
+
+@pytest.mark.parametrize(
+    "behaviour, error, words",
+    [
+        ("cancel", RunCancelled, "stopped by the template"),
+        ("crash", ZeroDivisionError, "the template divided by zero"),
+        ("malformed", OutputError, "unit"),
+    ],
+)
+def test_the_error_of_the_template_comes_out_when_prefect_is_lost_at_the_end(
+    prefect_lost_at_the_end, behaviour, error, words
+):
+    with fake_engine(), pytest.raises(error, match=words):
+        run_algorithm("probe", {"behaviour": behaviour}, context())
+
+
+def test_prefect_lost_before_the_template_has_run_is_an_error(prefect_harness, monkeypatch, recorder):
+    from prefect import flow_engine
+
+    def lost(client, state, **kwargs):
+        raise ConnectionError("all connection attempts failed")
+
+    monkeypatch.setattr(flow_engine, "propose_state_sync", lost)
+    with fake_engine() as engine, pytest.raises(ConnectionError):
+        run_algorithm("probe", {}, context(recorder))
+    assert engine.calls == [] and recorder.outputs == {}
+
+
+def test_an_interrupt_at_the_end_is_not_held_back(prefect_harness, monkeypatch):
+    from prefect import flow_engine
+
+    propose = flow_engine.propose_state_sync
+
+    def interrupted(client, state, **kwargs):
+        if state.is_completed():
+            raise KeyboardInterrupt
+        return propose(client, state, **kwargs)
+
+    monkeypatch.setattr(flow_engine, "propose_state_sync", interrupted)
+    with fake_engine(), pytest.raises(KeyboardInterrupt):
+        run_algorithm("probe", {}, context())
+
+
 def test_run_algorithm_is_exported_lazily():
     from qbitbridge import algorithms
 
