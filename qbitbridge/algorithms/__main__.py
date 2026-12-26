@@ -212,14 +212,15 @@ def _steps_on_stderr() -> Iterator[None]:
     log = logging.getLogger("qbitbridge.algorithms")
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(message)s"))
-    previous = log.level
+    previous = (log.level, log.propagate)
     log.addHandler(handler)
     log.setLevel(logging.INFO)
+    log.propagate = False  # or Prefect's console handler prints every step a second time
     try:
         yield
     finally:
         log.removeHandler(handler)
-        log.setLevel(previous)
+        log.level, log.propagate = previous
 
 
 @contextmanager

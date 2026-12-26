@@ -465,13 +465,14 @@ class FlowContext:
         self.usage["circuits"] += done
         self.usage["shots"] += done * shots
         self.usage["engine_seconds"] = float(self.usage["engine_seconds"]) + float(result.seconds)
-        info = {key: value for key, value in result.metadata.items() if key != "hostname"}
-        info.update(
-            id=result.engine,
-            version=result.engine_version,
-            device=result.device,
-            precision=result.precision,
-        )
+        info = {
+            "id": result.engine,
+            "version": result.engine_version,
+            "device": result.device,
+            "precision": result.precision,
+        }
+        # what the run said about itself, except where it ran: a host name is not for a result file
+        info.update((key, value) for key, value in result.metadata.items() if key != "hostname" and key not in info)
         self.engine_info.clear()
         self.engine_info.update(info)
 
