@@ -375,6 +375,9 @@ table after every bond length, so the progress can be watched while a run is und
   ``max_iterations`` once its steps have become small. ``"spsa"`` measures two points per iteration,
   always uses every iteration, and has a ``seed`` for its random directions. Both are behind
   ``qbitbridge.algorithms.optimizers.minimize``; the circuits of one iteration go to the engine together.
+  ``"cobyla"`` needs SciPy 1.16 or newer, which the package requires: older versions hold one lock for
+  the whole process while COBYLA runs, so ``minimize`` refuses to start it there
+  (``OptimizerUnavailable``) rather than let every other run in the process wait.
 * **The final point.** The values an optimiser collects on the way are not a fair estimate of where
   it ends up, so the final parameters are measured once more, with four times the shots of an
   iteration (at most 1,000,000): the ``sample`` step of ``qaoa-maxcut`` and the ``measure`` step of

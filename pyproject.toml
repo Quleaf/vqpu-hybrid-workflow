@@ -47,7 +47,9 @@ dependencies = [
     "dask-jobqueue",
     "numpy",
     "pydantic",
-    "scipy",
+    # the "cobyla" optimiser of qbitbridge.algorithms: older versions run COBYLA under a lock shared
+    # by the whole process, which would make concurrent runs in one process take turns
+    "scipy>=1.16",
     "spython",
     "matplotlib",
     # "sckikit-image",
