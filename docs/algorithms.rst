@@ -37,6 +37,23 @@ The templates that ship with QBitBridge are:
      - search
      - Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
        success probability with the ideal curve.
+   * - ``qpe``
+     - phase
+     - Estimates the phase of a phase gate; runs one size of counting register or a range of them and
+       shows the error shrinking as counting qubits are added.
+   * - ``parameter-sweep``
+     - sweep
+     - Runs a circuit of your own, written in OpenQASM 3, over a grid of values of one or two of its
+       parameters and plots the probability of one measured bitstring.
+   * - ``qaoa-maxcut``
+     - variational
+     - Splits the nodes of a graph into two sides so that as many edges as possible cross: a layered
+       circuit is tuned by a classical optimiser, then sampled, and the best cut is compared with the
+       true maximum.
+   * - ``vqe-h2``
+     - variational
+     - Finds the ground-state energy of the hydrogen molecule on two qubits, at one bond length or
+       along a scan of them, and compares it with the exact and the Hartree-Fock energies.
 
 .. note::
 
@@ -57,6 +74,12 @@ Running a template from the command line
    python -m qbitbridge.algorithms run grover \
        --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
        --shots 2000 --seed 7 --out grover.json
+   python -m qbitbridge.algorithms run qpe --params '{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'
+   python -m qbitbridge.algorithms run parameter-sweep --params @sweep.json --shots 2000
+   python -m qbitbridge.algorithms run qaoa-maxcut \
+       --params '{"graph": {"kind": "ring", "nodes": 4}, "layers": 1}' --shots 4096
+   python -m qbitbridge.algorithms run vqe-h2 \
+       --params '{"bond_length": {"start": 0.5, "stop": 2.0, "points": 4}}' --shots 8192 --out h2.json
 
 ``run`` prints each step as it happens on standard error and writes one JSON object, to the file
 named by ``--out`` or to standard output:
@@ -127,6 +150,47 @@ a task on a Dask worker started through Slurm or PBS:
 The workers must be able to reach the Prefect server, so a cluster run requires ``PREFECT_API_URL``;
 the temporary server of a local run is not reachable from other nodes. The workers also need the
 same Python environment as the command: QBitBridge, Qiskit and the engine.
+
+Sweeping a circuit of your own
+------------------------------
+
+``parameter-sweep`` takes its circuit as OpenQASM 3 text, so its parameters are easiest to keep in a
+file. The circuit names its free parameters with ``input float``; one or two of them are swept, and
+any others are given a value in ``fixed``:
+
+.. code-block:: json
+
+   {
+     "circuit": "OPENQASM 3.0;\ninclude \"stdgates.inc\";\ninput float theta;\ninput float phi;\nqubit[2] q;\nbit[2] c;\nry(theta) q[0];\nry(phi) q[1];\nc[0] = measure q[0];\nc[1] = measure q[1];\n",
+     "sweep": [{"name": "theta", "start": 0, "stop": 3.141592653589793, "points": 9}],
+     "fixed": {"phi": 0.5},
+     "observe": "01"
+   }
+
+.. code-block:: bash
+
+   python -m qbitbridge.algorithms run parameter-sweep --params @sweep.json --shots 2000
+
+``observe`` is the measured bitstring whose probability is reported, with one character per classical
+bit of the circuit and classical bit 0 on the right. With one swept parameter the result is one curve;
+with two, every combination is run and there is one curve per value of the second parameter, which
+may have at most 8 values.
+
+The text is checked before it becomes a circuit:
+
+* it is OpenQASM 3: a version header, if there is one, says ``OPENQASM 3;``, ``3.0`` or ``3.1``. A
+  text without a header is read as OpenQASM 3;
+* the only file it may include is ``stdgates.inc``, and the word ``include`` may appear nowhere else,
+  not even in a comment;
+* every ``input`` parameter is either swept or fixed, and every swept or fixed name is declared;
+* it measures at least one qubit into a classical bit;
+* it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
+  at most 20 000 operations once its gate definitions are expanded and its ``for`` loops unrolled.
+  Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
+  loops are not supported, and ``pow`` applies to gates of at most 8 qubits.
+
+Reading OpenQASM 3 needs the ``qiskit-qasm3-import`` and ``openqasm3`` packages. The ``sim`` extra
+installs both, at the versions the template is tested with.
 
 Running a template from Python
 ==============================
@@ -298,6 +362,37 @@ and every value is JSON-serialisable:
 ``qbitbridge.algorithms.base.validate_output`` checks a value against its type. ``run_algorithm``
 applies that check to everything a template returns, so a malformed output never leaves a run.
 
+Variational templates
+=====================
+
+``qaoa-maxcut`` and ``vqe-h2`` repeat a loop: run circuits, work out a number from the counts, let a
+classical optimiser choose the next parameters. A run of either reports one step per optimiser
+iteration, whose detail carries the iteration number and the value that was measured (``objective``).
+The curve is published again after every iteration, or, in a scan of ``vqe-h2``, the curve and the
+table after every bond length, so the progress can be watched while a run is under way.
+
+* **Optimisers.** ``"cobyla"`` (SciPy's COBYLA) measures one point per iteration and may stop before
+  ``max_iterations`` once its steps have become small. ``"spsa"`` measures two points per iteration,
+  always uses every iteration, and has a ``seed`` for its random directions. Both are behind
+  ``qbitbridge.algorithms.optimizers.minimize``; the circuits of one iteration go to the engine together.
+* **The final point.** The values an optimiser collects on the way are not a fair estimate of where
+  it ends up, so the final parameters are measured once more, with four times the shots of an
+  iteration (at most 1,000,000): the ``sample`` step of ``qaoa-maxcut`` and the ``measure`` step of
+  ``vqe-h2``. The reported cut and energy come from that measurement.
+* **Outputs that depend on the run.** ``qaoa-maxcut`` finds the true maximum cut by trying every split
+  for graphs of up to 16 nodes; beyond that ``approximation_ratio`` is left out. ``vqe-h2`` returns
+  ``energy_curve``, ``final_energy``, ``exact_energy``, ``error`` and ``parameters`` for one bond
+  length, and ``dissociation_curve`` and ``energies`` for a scan.
+* **Limits.** ``max_iterations`` bounds one optimisation. A scan of ``vqe-h2`` runs one optimisation per
+  bond length, each starting from the parameters the previous one ended at; the number of circuits
+  of the whole scan is what is checked against ``max_circuits``.
+* **Bit order.** In ``qaoa-maxcut`` node ``i`` is qubit ``i``: the rightmost character of a measured
+  bitstring is node 0. In ``vqe-h2`` the Hartree-Fock state is ``01``.
+
+The Hamiltonian of ``vqe-h2`` is derived in ``qbitbridge.algorithms.chemistry.h2_sto3g`` from the bond
+length alone: integrals over the STO-3G basis functions, the molecular orbitals, and the parity
+mapping to two qubits. No chemistry package is needed.
+
 Writing a new template
 ======================
 
@@ -356,7 +451,8 @@ runs circuits with ``ctx.execute`` and returns one value per declared output:
 ``ctx.execute`` submits the circuits to the flow's task runner in batches, at most
 ``limits.max_parallel`` at a time, returns the counts in input order and keeps ``ctx.usage`` up to
 date. A template that loops, such as a variational algorithm, uses one step per iteration, calls
-``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``.
+``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``;
+``qaoa_maxcut.py`` and ``vqe_h2.py`` do this with the optimisers of ``optimizers.py``.
 
 **A spec.** The module ends by registering its description:
 

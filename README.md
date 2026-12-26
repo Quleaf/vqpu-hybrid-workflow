@@ -210,10 +210,17 @@ python -m qbitbridge.algorithms run bernstein-vazirani --params '{"secret": "101
 python -m qbitbridge.algorithms run grover \
     --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
     --engine aer --device CPU --shots 2000 --seed 7 --out grover.json
+python -m qbitbridge.algorithms run qpe --params '{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'
+# a circuit of your own, in OpenQASM 3, over a grid of values of its parameters
+python -m qbitbridge.algorithms run parameter-sweep --params @sweep.json
 
 # the same, with the circuits on the workers of a cluster specification
 python -m qbitbridge.algorithms run grover --params '{"num_qubits": 10, "marked": ["1011001110"]}' \
     --cluster workflow/clusters/example.yaml --runner circuit
+
+# variational templates report one step per optimiser iteration
+python -m qbitbridge.algorithms run qaoa-maxcut --params '{"graph": {"kind": "ring", "nodes": 4}}' --shots 4096
+python -m qbitbridge.algorithms run vqe-h2 --params '{"bond_length": 0.735}' --shots 8192 --out h2.json
 ```
 
 Bitstrings follow Qiskit's order: the rightmost character is qubit 0. The same can be done from Python with `qbitbridge.algorithms.run_algorithm`, and `qbitbridge.sim` can be used on its own to run circuits on either engine. See [Algorithm templates](docs/algorithms.rst) for the options, the Python interface, and how to write and test a new template.

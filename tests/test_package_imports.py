@@ -139,7 +139,8 @@ def test_catalogue_needs_neither_prefect_nor_a_simulator():
             sys.modules[blocked] = None
         from qbitbridge.algorithms import catalogue, get_algorithm, validate_params
         entries = catalogue()
-        assert [entry["id"] for entry in entries] == ["bernstein-vazirani", "grover"], entries
+        ids = {entry["id"] for entry in entries}
+        assert {"bernstein-vazirani", "grover", "qpe", "parameter-sweep", "qaoa-maxcut", "vqe-h2"} <= ids, entries
         spec = get_algorithm("grover")
         params = validate_params(spec, {"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 3}})
         plan = spec.plan(params)
