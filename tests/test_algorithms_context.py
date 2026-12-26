@@ -3,15 +3,18 @@
 The engine is the stand-in from ``qbitbridge.sim.testing``; nothing is simulated.
 """
 
+import gc
 import time
 import logging
+import weakref
 import threading
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
 from qbitbridge.sim import BackendSpec, EngineRunError
-from qbitbridge.algorithms import context as context_module
+from qbitbridge.algorithms import batches, context as context_module
 from qbitbridge.sim.testing import fake_engine
 from qbitbridge.algorithms.base import (
     Limits,
@@ -789,12 +792,16 @@ class FakeDaskFuture:
         self.key = key
         self.finished = finished
         self.cancel_calls = 0
+        self.client = object()
 
-    def cancel(self) -> None:
+    def cancel(self, force: bool = False) -> None:
         self.cancel_calls += 1
 
     def done(self) -> bool:
         return self.finished or self.cancel_calls > 0
+
+    def cancelled(self) -> bool:
+        return self.cancel_calls > 0
 
 
 class FakePrefectFuture:
@@ -836,6 +843,8 @@ class FakeRunner:
 
     def __init__(self, outcomes=None, release: threading.Event | None = None) -> None:
         self.futures: list = []
+        self.reports_as: list = []
+        self.key_of = "run-circuits-{}".format
         self._outcomes = list(outcomes) if outcomes is not None else None
         self._release = release
 
@@ -843,9 +852,10 @@ class FakeRunner:
         ctx._submitter = lambda: self.submit
         return self
 
-    def submit(self, spec, batch, shots):
+    def submit(self, spec, batch, shots, report_as=None):
+        self.reports_as.append(report_as)
         outcome = self._outcomes.pop(0) if self._outcomes else run_result(len(batch))
-        future = FakePrefectFuture(f"run-circuits-{len(self.futures)}", outcome, self._release)
+        future = FakePrefectFuture(self.key_of(len(self.futures)), outcome, self._release)
         self.futures.append(future)
         return future
 
@@ -938,9 +948,9 @@ def test_non_string_keys_are_returned_as_strings():
     release = threading.Event()
     ctx = FlowContext(BackendSpec(), shots=10)
     runner = FakeRunner(release=release).install(ctx)
+    runner.key_of = lambda index: ("run-circuits", index)
     thread, _ = in_thread(lambda: ctx.execute(circuits(1)))
     wait_until(lambda: len(runner.futures) == 1)
-    runner.futures[0].wrapped_future.key = ("run-circuits", 0)
     assert ctx.in_flight_keys() == ["('run-circuits', 0)"]
     release.set()
     thread.join(timeout=10)
@@ -1282,6 +1292,11 @@ class DaskLike:
     def __init__(self) -> None:
         self.client = FakeDaskClient()
 
+    def worker_says(self, event: str, batch, worker: str = "tcp://worker-0") -> None:
+        """An event as the scheduler passes it on: ``batch`` has ``"started"`` or ``"ended"`` on ``worker``."""
+        assert self.client.handlers == {batches.TOPIC: batches.hear}
+        batches.hear((0.0, {"batch": batch, "event": event, "worker": worker}))
+
 
 def test_a_queued_batch_uses_no_budget_and_a_started_one_does(clock):
     ctx = FlowContext(BackendSpec(), shots=10)
@@ -1289,8 +1304,8 @@ def test_a_queued_batch_uses_no_budget_and_a_started_one_does(clock):
     ctx._bind(limits(max_run_seconds=10), ())
     runner = FakeRunner(release=threading.Event()).install(ctx)
     dask = DaskLike()
-    topic = ctx._listen_for_the_start(dask)
-    assert ctx._listen_for_the_start(dask) == topic  # one subscription for the whole run
+    ctx._listen(dask)
+    ctx._listen(dask)  # one subscription for the whole run: the stand-in refuses a second
 
     thread, box = in_thread(lambda: ctx.execute(circuits(1)))
     wait_until(lambda: runner.futures)
@@ -1298,14 +1313,13 @@ def test_a_queued_batch_uses_no_budget_and_a_started_one_does(clock):
     time.sleep(0.2)
     assert thread.is_alive() and "error" not in box
 
-    dask.client.handlers[topic]((0.0, "started"))  # a worker takes it up
+    dask.worker_says("started", runner.reports_as[0])  # a worker takes it up
     clock.now += 9
     time.sleep(0.2)
     assert thread.is_alive() and "error" not in box
     clock.now += 2
     thread.join(timeout=10)
     assert isinstance(box.get("error"), LimitExceeded)
-    assert runner.futures[0].wrapped_future.cancel_calls == 1  # and Dask is asked to drop it
 
 
 def test_without_any_word_from_the_worker_the_start_follows_from_the_result(clock):
@@ -1322,7 +1336,8 @@ def test_without_any_word_from_the_worker_the_start_follows_from_the_result(cloc
 
 def test_a_task_runner_without_a_dask_client_is_not_listened_to():
     ctx = FlowContext(BackendSpec(), shots=10)
-    assert ctx._listen_for_the_start(object()) is None
+    ctx._listen(object())
+    assert ctx._listening is None
 
     class Unwilling(DaskLike):
         def __init__(self) -> None:
@@ -1332,4 +1347,300 @@ def test_a_task_runner_without_a_dask_client_is_not_listened_to():
         def refuse(self, topic, handler):
             raise RuntimeError("not connected")
 
-    assert ctx._listen_for_the_start(Unwilling()) is None
+    ctx._listen(Unwilling())
+    assert ctx._listening is None
+
+
+# --- batches that outlive the run, with stand-in futures ---------------------------------------------------
+
+
+class Follower:
+    """The small client that follows what a run left behind, and the cluster it is connected to."""
+
+    def __init__(self) -> None:
+        self.status = "running"
+        self.closed = threading.Event()
+        self.states: dict = {}  # what the scheduler says about a key; nothing about one it has forgotten
+        self.workers = {"tcp://worker-0": 1}
+        self.computing: dict = {"tcp://worker-0": None}  # what a worker says it computes; None: no answer
+        self.scheduler = SimpleNamespace(get_task_status=None)
+        self.connections = 0
+        self.forgotten: list = []
+        self.looks = 0
+
+    def connect(self, run_client):
+        self.connections += 1
+        self.closed.clear()
+        return self
+
+    def forget(self, client, wanted) -> None:
+        for batch in wanted:
+            self.forgotten.append(batch.key)
+            self.states.pop(batch.key, None)
+
+    def sync(self, what, keys, callback_timeout):
+        self.looks += 1
+        return {key: self.states.get(key) for key in keys}
+
+    def nthreads(self) -> dict:
+        return dict(self.workers)
+
+    def run(self, function, workers, on_error, callback_timeout) -> dict:
+        return {worker: self.computing[worker] for worker in workers}
+
+    def close(self) -> None:
+        self.closed.set()
+
+    def look_again(self) -> None:
+        """Return after the batches were looked at once more, from the first question to what follows from it."""
+        looks = self.looks
+        wait_until(lambda: self.looks >= looks + 2)
+
+
+@pytest.fixture
+def follower(monkeypatch) -> Follower:
+    stand_in = Follower()
+    monkeypatch.setattr(batches, "_connect", stand_in.connect)
+    monkeypatch.setattr(batches, "_forget", stand_in.forget)
+    monkeypatch.setattr(batches, "LOOK_SECONDS", 0.01)
+    return stand_in
+
+
+class Abandoned:
+    """A run with three batches out, the second of them computing. ``end`` makes it give up on them."""
+
+    def __init__(self, follower: Follower, clock: Clock | None = None) -> None:
+        self.follower = follower
+        self.clock = clock
+        self.switch = Switch()
+        self.interrupt = False
+        self.ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=self._is_cancelled)
+        self.ctx.poll_seconds = 0.01
+        self.ctx._bind(limits(max_parallel=3, max_run_seconds=10), ())
+        self.runner = FakeRunner(release=threading.Event()).install(self.ctx)
+        self.dask = DaskLike()
+        self.ctx._listen(self.dask)
+        self.thread, self.box = in_thread(lambda: self.ctx.execute(circuits(5)))
+        wait_until(lambda: len(self.runner.futures) == 3)
+        self.says("started", 1)
+        follower.states["run-circuits-1"] = "processing"
+
+    def _is_cancelled(self) -> bool:
+        if self.interrupt:
+            raise KeyboardInterrupt
+        return self.switch.on
+
+    def says(self, event: str, index: int, worker: str = "tcp://worker-0") -> None:
+        batches.hear((0.0, {"batch": self.runner.reports_as[index], "event": event, "worker": worker}))
+
+    def end(self, how: str) -> BaseException:
+        if how == "its time is spent":
+            self.clock.now += 11
+        elif how == "is_cancelled":
+            self.switch.on = True
+        elif how == "cancel_in_flight":
+            self.follower.states.clear()  # the scheduler forgets what is cancelled
+            self.ctx.cancel_in_flight()
+        elif how == "another batch failed":
+            first = self.runner.futures[0]
+            first._outcome = EngineRunError("no memory")
+            first.wrapped_future.finished = True
+        elif how == "an interrupt":
+            self.interrupt = True
+        self.thread.join(timeout=30)
+        assert not self.thread.is_alive()
+        self.interrupt = False
+        return self.box["error"]
+
+
+WAYS_TO_END = {
+    "its time is spent": LimitExceeded,
+    "is_cancelled": RunCancelled,
+    "cancel_in_flight": RunCancelled,
+    "another batch failed": EngineRunError,
+    "an interrupt": KeyboardInterrupt,
+}
+
+
+@pytest.mark.parametrize("how", WAYS_TO_END)
+def test_a_computing_batch_is_listed_until_it_ends_whatever_ended_the_run(how, follower, clock):
+    run = Abandoned(follower, clock)
+    ctx, futures = run.ctx, run.runner.futures
+    assert ctx.in_flight_keys() == ["run-circuits-0", "run-circuits-1", "run-circuits-2"]
+
+    assert type(run.end(how)) is WAYS_TO_END[how]
+    # what had not started is cancelled, and what computes is not, or the scheduler would forget where
+    assert [future.wrapped_future.cancel_calls > 0 for future in futures] == [True, how == "cancel_in_flight", True]
+    assert ctx.in_flight_keys() == ["run-circuits-1"]
+    follower.look_again()
+    thread, box = in_thread(ctx.in_flight_keys)
+    thread.join(timeout=10)
+    assert box["result"] == ["run-circuits-1"]
+
+    # neither the future of the run nor the Dask client of its flow is held on to
+    held = [weakref.ref(futures[1]), weakref.ref(run.dask.client)]
+    futures.clear()
+    run.box.clear()
+    run.dask = None
+    gc.collect()
+    assert [one() for one in held] == [None, None]
+
+    run.says("ended", 1)
+    assert ctx.in_flight_keys() == []
+
+
+def test_nothing_stays_open_once_the_last_batch_has_ended(follower, clock, monkeypatch):
+    monkeypatch.setattr(batches, "LATE_START_SECONDS", 0.05)
+    run = Abandoned(follower, clock)
+    run.end("its time is spent")
+    time.sleep(0.2)
+    assert follower.connections == 1 and not follower.closed.is_set()
+    run.says("ended", 1)
+    assert follower.closed.wait(timeout=10)
+    # should the scheduler hold a result by now, it is told to drop it
+    assert "run-circuits-1" in follower.forgotten
+    assert run.ctx._leftovers._batches == [] and run.ctx._leftovers._client is None
+
+
+def test_the_connection_closes_as_soon_as_the_last_batch_has_ended(follower, clock, monkeypatch):
+    """The word of the worker is enough; nobody has to look."""
+    monkeypatch.setattr(batches, "LOOK_SECONDS", 60)
+    monkeypatch.setattr(batches, "LATE_START_SECONDS", 0)
+    run = Abandoned(follower, clock)
+    run.end("its time is spent")
+    run.says("ended", 1)
+    assert follower.closed.wait(timeout=10)
+
+
+def test_no_connection_is_opened_when_nothing_was_left_behind(follower):
+    ctx = FlowContext(BackendSpec(), shots=10)
+    FakeRunner(outcomes=[EngineRunError("no memory")]).install(ctx)
+    ctx._listen(dask := DaskLike())
+    with pytest.raises(EngineRunError):
+        ctx.execute(circuits(3))
+    assert dask and follower.connections == 0 and ctx.in_flight_keys() == []
+
+
+def test_a_cancelled_batch_that_starts_all_the_same_is_listed_again(follower, clock):
+    """A worker had it already, and took it up before its cancellation arrived."""
+    run = Abandoned(follower, clock)
+    run.end("is_cancelled")
+    follower.look_again()
+    run.says("ended", 1)
+    assert run.ctx.in_flight_keys() == []
+    run.says("started", 2)
+    assert run.ctx.in_flight_keys() == ["run-circuits-2"]
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-2"]
+    run.says("ended", 2)
+    assert run.ctx.in_flight_keys() == []
+
+
+def test_cancel_in_flight_reaches_what_a_run_has_left_behind(follower, clock):
+    run = Abandoned(follower, clock)
+    run.end("its time is spent")
+    assert "run-circuits-1" not in follower.forgotten
+    run.ctx.cancel_in_flight()
+    assert "run-circuits-1" in follower.forgotten
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]  # which does not make its worker stop
+    run.says("ended", 1)
+    assert run.ctx.in_flight_keys() == []
+
+
+@pytest.mark.parametrize("how", ["its time is spent", "cancel_in_flight"])
+def test_a_batch_ends_with_its_worker(how, follower, clock):
+    run = Abandoned(follower, clock)
+    run.end(how)
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    follower.workers.clear()
+    wait_until(lambda: run.ctx.in_flight_keys() == [])
+    assert "run-circuits-1" in follower.forgotten  # so that Dask does not start it on another worker
+
+
+def test_a_worker_that_says_it_computes_something_else_settles_it(follower, clock):
+    """The word that the batch ended can be lost with the worker, and a new worker can have its address."""
+    run = Abandoned(follower, clock)
+    run.end("cancel_in_flight")
+    follower.computing["tcp://worker-0"] = ["run-circuits-1", "somebody-else"]
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    follower.computing["tcp://worker-0"] = OSError("not now")
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    follower.computing["tcp://worker-0"] = ["somebody-else"]
+    wait_until(lambda: run.ctx.in_flight_keys() == [])
+
+
+def test_a_batch_that_moved_to_another_worker_is_not_ended_by_the_first(follower, clock):
+    run = Abandoned(follower, clock)
+    run.end("its time is spent")
+    follower.workers["tcp://worker-1"] = 1
+    run.says("started", 1, "tcp://worker-1")
+    run.says("ended", 1, "tcp://worker-0")
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    run.says("ended", 1, "tcp://worker-1")
+    assert run.ctx.in_flight_keys() == []
+
+
+def test_what_was_left_on_a_cluster_is_gone_with_its_scheduler(follower, clock):
+    run = Abandoned(follower, clock)
+    run.end("its time is spent")
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    follower.status = "connecting"
+    wait_until(lambda: run.ctx.in_flight_keys() == [])
+    assert follower.closed.wait(timeout=10)
+
+
+def test_a_scheduler_that_is_too_busy_to_answer_changes_nothing(follower, clock):
+    run = Abandoned(follower, clock)
+
+    def no_answer(what, keys, callback_timeout):
+        follower.looks += 1
+        raise TimeoutError
+
+    follower.sync = no_answer
+    run.end("its time is spent")
+    follower.look_again()
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+
+
+def test_without_a_connection_of_its_own_a_batch_is_listed_for_as_long_as_its_future_says(clock, monkeypatch):
+    monkeypatch.setattr(batches, "_connect", lambda run_client: None)
+    run = Abandoned(Follower(), clock)
+    run.end("its time is spent")
+    assert run.ctx.in_flight_keys() == ["run-circuits-1"]
+    run.runner.futures[1].wrapped_future.finished = True
+    assert run.ctx.in_flight_keys() == []
+
+
+def test_two_calls_that_failed_share_one_connection(follower, clock):
+    run = Abandoned(follower, clock)
+    run.end("another batch failed")
+    thread, box = in_thread(lambda: run.ctx.execute(circuits(2)))
+    wait_until(lambda: len(run.runner.futures) == 5)
+    follower.states["run-circuits-3"] = "processing"
+    run.says("started", 3)
+    clock.now += 11
+    thread.join(timeout=30)
+    assert isinstance(box["error"], LimitExceeded)
+    assert run.ctx.in_flight_keys() == ["run-circuits-1", "run-circuits-3"]
+    assert follower.connections == 1
+    run.says("ended", 1)
+    run.says("ended", 3)
+    assert run.ctx.in_flight_keys() == []
+
+
+def test_an_event_that_makes_no_sense_is_ignored():
+    for event in (None, (0.0, "started"), (0.0, {"batch": "unknown", "event": "started", "worker": "w"}), (0.0, {})):
+        batches.hear(event)
+
+
+def test_a_scheduler_that_cannot_be_reached_is_no_error(monkeypatch, caplog):
+    pytest.importorskip("distributed")
+    monkeypatch.setattr(batches, "CONNECT_SECONDS", 0.3)
+    nowhere = SimpleNamespace(scheduler=SimpleNamespace(address="tcp://127.0.0.1:9"), security=None)
+    with caplog.at_level(logging.WARNING, logger="qbitbridge.algorithms"):
+        assert batches._connect(nowhere) is None
+    assert "cannot follow the circuits that are still computing" in caplog.text

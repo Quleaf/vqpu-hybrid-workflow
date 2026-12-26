@@ -29,8 +29,9 @@ How the start is learned depends on the task runner:
   is running. It is asked whenever the wait for a batch is interrupted, a few
   times per second.
 * Under Dask a future looks the same whether its task is queued or computing, so
-  the worker says it: the circuit task writes one event to Dask's event log as it
-  starts, and the scheduler passes it on to this process.
+  the worker says it: the circuit task writes an event to Dask's event log as it
+  starts, and the scheduler passes it on to this process (see
+  :mod:`qbitbridge.algorithms.batches`).
 * Every batch also reports with its result how long it was at work, which gives
   the start in hindsight, should a task runner offer none of the above.
 
@@ -44,8 +45,8 @@ out whether a flow is running.
 from __future__ import annotations
 
 import time
-import uuid
 import logging
+import weakref
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 from contextlib import contextmanager
@@ -63,6 +64,7 @@ from .base import (
     LimitExceeded,
     validate_output,
 )
+from .batches import TOPIC, Batch, Leftovers, hear
 
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
@@ -237,10 +239,12 @@ class FlowContext:
     # when the first circuit began to compute, on this process's monotonic clock; None until it is known
     _began: float | None = field(default=None, init=False, repr=False)
     _began_lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
-    # the Dask topic on which workers say that they have started; None when the task runner is not Dask
-    _start_topic: str | None = field(default=None, init=False, repr=False)
-    # batches submitted by execute() and not yet collected, oldest first: (index of first circuit, future)
+    # a weak reference to the Dask client that passes on what workers say about the batches, if there is one
+    _listening: Any = field(default=None, init=False, repr=False, compare=False)
+    # batches submitted by execute() and not yet collected, oldest first
     _in_flight: deque = field(default_factory=deque, init=False, repr=False, compare=False)
+    # batches that were out when a call of execute() raised, until they finish
+    _leftovers: Leftovers = field(default_factory=Leftovers, init=False, repr=False, compare=False)
     _lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _stop: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
 
@@ -395,17 +399,19 @@ class FlowContext:
         counting from 0 across calls, runs with seed ``backend.seed + n`` when a seed is set.
 
         Cancellation is looked for before every batch is submitted, while a batch is awaited, and
-        after every batch, the last one included. Once it is seen, no further batch is submitted,
-        :class:`RunCancelled` is raised without waiting for the batches that are out, and those
-        batches are asked to cancel on the way. A cancelled run never returns counts to carry on
-        with. ``usage`` is updated as each batch returns, so it also counts a batch that finished
-        just as the run was cancelled. What can still happen to batches already submitted is
-        described under :meth:`cancel_in_flight`.
+        after every batch, the last one included. Once it is seen, no further batch is submitted and
+        :class:`RunCancelled` is raised without waiting for the batches that are out. A cancelled run
+        never returns counts to carry on with. ``usage`` is updated as each batch returns, so it also
+        counts a batch that finished just as the run was cancelled.
 
         The time budget is looked at before every submission and while a batch is awaited, never when
         nothing is left to wait for (see "The time budget" at the top of this module). A run whose
-        budget ends stops like a cancelled one: the batches that are out are asked to cancel and are
-        not waited for, and the one that is computing runs to its end unless its worker is stopped.
+        budget ends stops like a cancelled one.
+
+        Whatever makes this method raise, batches can still be out at that moment. The ones that have
+        not started are cancelled. One that is computing cannot be interrupted: it runs to its end,
+        its result is dropped, and :meth:`in_flight_keys` lists it until then. How to have it stop
+        earlier is described under :meth:`cancel_in_flight`.
 
         Args:
             circuits: the circuits, each with its measurements.
@@ -448,11 +454,11 @@ class FlowContext:
 
         def collect() -> None:
             with self._lock:
-                start, future = self._in_flight[0]
-            result = self._await(future)
+                batch = self._in_flight[0]
+            result = self._await(batch.future)
             with self._lock:
                 self._in_flight.popleft()
-            counts[start : start + len(result.counts)] = result.counts
+            counts[batch.start : batch.start + len(result.counts)] = result.counts
             self._account(result, shots)
             if step is not None:
                 step.update(circuits_done=step.detail["circuits_done"] + len(result.counts))
@@ -479,37 +485,36 @@ class FlowContext:
         except BaseException:
             # whatever went wrong, nothing this call submitted is wanted any more
             with self._lock:
-                abandoned = [future for _, future in self._in_flight]
+                abandoned = list(self._in_flight)
+                left = self._leftovers.take(abandoned)
                 self._in_flight.clear()
-            for future in abandoned:
-                _cancel(future)
+            for batch in abandoned:
+                batch.give_up()
+            self._leftovers.follow(left)
             raise
         return counts
 
     def in_flight_keys(self) -> list[str]:
         """The Dask keys of the circuit tasks :meth:`execute` has submitted that have not finished.
 
-        Empty when the task runner is not Dask: only a future that wraps a ``distributed.Future``
-        has a key. This is how whoever owns the cluster finds the workers that are computing for
-        this run when it has to stop them. Safe to call from another thread while :meth:`execute`
-        is waiting.
+        This is how whoever owns the cluster finds the workers that are computing for this run when it
+        has to stop them. A batch is listed from its submission until it has really finished, whatever
+        becomes of the run: also after :meth:`execute`, and the flow, have returned or raised because
+        the run was cancelled, its time was spent, another batch failed or for any other reason. While
+        a listed batch computes, the scheduler knows which worker it is on, unless
+        :meth:`cancel_in_flight` was called: a scheduler forgets what is cancelled, at once.
+
+        Empty when the task runner is not Dask: only a future that wraps a ``distributed.Future`` has
+        a key. Empty too once a cluster is gone that the flow had started for itself.
+
+        Safe to call at any time and from any thread. It asks neither the scheduler nor a worker: the
+        end of a batch is reported by its worker as it happens, and the loss of a worker is noticed
+        within seconds.
         """
         with self._lock:
-            futures = [future for _, future in self._in_flight]
-        keys: list[str] = []
-        for future in futures:
-            try:
-                wrapped = getattr(future, "wrapped_future", None)
-                key = getattr(wrapped, "key", None)
-                if key is None:
-                    continue
-                done = getattr(wrapped, "done", None)
-                if callable(done) and done():
-                    continue
-                keys.append(str(key))
-            except Exception as error:  # a future in an odd state must not break the caller
-                logger.debug("could not read the key of an in-flight batch: %s", error)
-        return keys
+            batches = [batch for batch in self._in_flight if batch.key is not None]
+            keys = [batch.key for batch in batches if not batch.finished()] + self._leftovers.keys()
+        return [str(key) for key in keys]
 
     def cancel_in_flight(self) -> None:
         """Cancel the batches :meth:`execute` has submitted, and submit no more.
@@ -532,21 +537,30 @@ class FlowContext:
 
         So after this call a queued batch may still start, and a running one keeps running; their
         results are discarded, never returned and never counted in ``usage``. Compute is stopped
-        for certain only by stopping the workers, which is the business of whoever owns the cluster
-        (:meth:`in_flight_keys` says which tasks are out).
+        for certain only by stopping the workers, which is the business of whoever owns the cluster.
+        It takes three steps, in this order:
+
+        1. Take :meth:`in_flight_keys` and ask the scheduler which workers hold them. It knows this
+           only until the next step.
+        2. Call this method, also when the run has ended already. A batch whose worker is lost is
+           otherwise given to another worker by Dask.
+        3. Stop those of the workers that are still computing one of the keys.
         """
         try:
             with self._lock:
                 self._stop.set()
-                futures = [future for _, future in self._in_flight]
-            for future in futures:
-                _cancel(future)
+                batches = list(self._in_flight)
+            for batch in batches:
+                batch.cancel()
+            self._leftovers.cancel()
         except Exception as error:  # pragma: no cover - nothing above is expected to raise
             logger.debug("cancelling in-flight batches failed: %s", error)
 
     # --- internals of execute ------------------------------------------------------------------
 
-    def _submit_batch(self, submit: Callable[..., Any], start: int, spec: BackendSpec, batch: list, shots: int) -> None:
+    def _submit_batch(
+        self, submit: Callable[..., Any], start: int, spec: BackendSpec, circuits: list, shots: int
+    ) -> None:
         """Hand one batch over and record it, unless :meth:`cancel_in_flight` got there first.
 
         The stop flag is read, the batch submitted and its future recorded under the lock in which
@@ -560,23 +574,27 @@ class FlowContext:
                 if self._stop.is_set():
                     raise RunCancelled("the run was cancelled")
             self._computing_at(time.monotonic())
-            future = submit(spec, batch, shots)
+            submitted = Batch(start)
+            submitted.submitted_as(submit(spec, circuits, shots))
             with self._lock:
-                self._in_flight.append((start, future))
+                self._in_flight.append(submitted)
             return
+        reports = self._listening is not None and self._listening() is not None
+        submitted = Batch(start, on_start=lambda: self._computing_at(time.monotonic()), reports=reports)
+        report = {"report_as": submitted.id} if reports else {}
         with self._lock:
             if self._stop.is_set():
                 raise RunCancelled("the run was cancelled")
-            future = submit(spec, batch, shots)
-            self._in_flight.append((start, future))
+            submitted.submitted_as(submit(spec, circuits, shots, **report))
+            self._in_flight.append(submitted)
             cancelled_meanwhile = self._stop.is_set()
         if cancelled_meanwhile:
             # Only this thread could have set the flag while it held the lock: something reached
             # cancel_in_flight() from inside the submission, before this batch was on record.
-            _cancel(future)
+            submitted.cancel()
             raise RunCancelled("the run was cancelled")
 
-    def _submitter(self) -> Callable[[BackendSpec, list, int], Any]:
+    def _submitter(self) -> Callable[..., Any]:
         """How a batch is started: through the running flow's task runner, or directly when there is none."""
         try:
             from prefect.context import FlowRunContext
@@ -587,35 +605,26 @@ class FlowContext:
             return _run_inline
         from .tasks import run_circuits_task
 
-        # Asked for as long as the start is not known, so a worker is not made to report every batch.
-        topic = self._listen_for_the_start(flow_run.task_runner) if self._began is None else None
-        if topic is None:
-            return run_circuits_task.submit
+        self._listen(flow_run.task_runner)
+        return run_circuits_task.submit
 
-        def submit(spec: BackendSpec, circuits: list, shots: int) -> Any:
-            return run_circuits_task.submit(spec, circuits, shots, start_topic=topic if self._began is None else None)
+    def _listen(self, task_runner: Any) -> None:
+        """Under Dask, have this process told when a worker starts a batch and when it is through with it.
 
-        return submit
-
-    def _listen_for_the_start(self, task_runner: Any) -> str | None:
-        """Under Dask, have this process told when a worker starts a batch. Returns the topic to announce it on.
-
-        None for any other task runner. Subscribing before the first submission leaves no gap: both
-        go to the scheduler over the same connection, in this order.
+        Subscribing before the first submission leaves no gap: both go to the scheduler over the same
+        connection, in this order.
         """
-        if self._start_topic is None:
-            client = getattr(task_runner, "client", None)
-            subscribe = getattr(client, "subscribe_topic", None)
-            if not callable(subscribe):
-                return None
-            topic = f"qbitbridge-start-{uuid.uuid4().hex}"
-            try:
-                subscribe(topic, lambda event: self._computing_at(time.monotonic()))
-            except Exception as error:  # the start is then learned from the first result
-                logger.debug("cannot listen for the start of the circuits: %s", error)
-                return None
-            self._start_topic = topic
-        return self._start_topic
+        client = getattr(task_runner, "client", None)
+        if client is not None and self._listening is not None and self._listening() is client:
+            return
+        self._listening = None
+        if not callable(getattr(client, "subscribe_topic", None)):
+            return
+        try:
+            client.subscribe_topic(TOPIC, hear)
+            self._listening = weakref.ref(client)
+        except Exception as error:  # the start is then learned from the first result
+            logger.debug("cannot listen for the start of the circuits: %s", error)
 
     def _await(self, future: Any) -> RunResult:
         """Wait for a batch, looking at the cancellation flag and the time budget while it runs."""
@@ -667,13 +676,3 @@ class FlowContext:
             info["reported_by_engine"] = False
         self.engine_info.clear()
         self.engine_info.update(info)
-
-
-def _cancel(future: Any) -> None:
-    """Ask the task runner to drop a batch that is no longer wanted. Best effort; never raises."""
-    try:
-        wrapped = getattr(future, "wrapped_future", None)
-        if wrapped is not None and hasattr(wrapped, "cancel"):
-            wrapped.cancel()
-    except Exception as error:
-        logger.debug("could not cancel a batch: %s", error)

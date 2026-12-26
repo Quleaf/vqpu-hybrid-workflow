@@ -284,16 +284,18 @@ for each. Device, method and precision then name everything that occurred, joine
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
 the task runner is not Dask. ``ctx.cancel_in_flight()`` asks those batches to cancel and makes the
-run raise ``RunCancelled`` promptly. Both methods may be called from another thread.
+run raise ``RunCancelled`` promptly. Both methods may be called from another thread, and also after
+the run has ended.
 
-What a cancellation does to a run's batches depends on how far each one has got:
+What a cancellation does to a run's batches depends on how far each one has got. The same holds for a
+run whose time budget ends, or one of whose batches fails:
 
 .. list-table::
    :header-rows: 1
    :widths: 30 70
 
    * - The batch is
-     - After ``cancel_in_flight()`` has returned, or ``is_cancelled()`` was seen to be true
+     - After ``cancel_in_flight()`` has returned, or the run has raised
    * - not submitted yet
      - It is never submitted. This is guaranteed.
    * - submitted and still queued
@@ -302,10 +304,20 @@ What a cancellation does to a run's batches depends on how far each one has got:
        worker gets to it before the cancellation does.
    * - computing
      - It is not interrupted and runs to its end. Dask cannot interrupt a running task.
+       ``in_flight_keys()`` lists it until then, also when the run has long raised.
 
-The results of batches that start or finish after the cancellation are discarded: they are not
-returned and not counted in ``usage``. Stopping the compute itself means stopping the workers, which
-is up to the owner of the cluster.
+The results of batches that start or finish after that are discarded: they are not returned and not
+counted in ``usage``. Stopping the compute itself means stopping the workers, which is up to the owner
+of the cluster and goes in this order:
+
+#. Take ``ctx.in_flight_keys()`` and ask the scheduler which workers hold these keys. A scheduler
+   forgets a key as soon as it is cancelled, so this comes first.
+#. Call ``ctx.cancel_in_flight()``. Without it Dask would give the batch of a stopped worker to another
+   one.
+#. Stop those of the workers that are still computing one of the keys.
+
+To follow the batches a run has left behind, the context opens a small Dask client of its own when the
+run gives up on them. It closes as soon as the last of them has finished.
 
 The time budget
 ---------------
@@ -313,17 +325,17 @@ The time budget
 ``limits.max_run_seconds`` is counted from the moment the first circuit of the run starts to compute.
 Waiting for the first worker, which on a busy cluster can take hours, does not use any of it; what
 comes after that moment does, a later wait for a worker included. When the budget ends while circuits
-are out or still to be submitted, the run raises ``LimitExceeded``: it stops waiting, asks the batches
-that are out to cancel, and submits no more. As after a cancellation, a batch that is computing runs to
-its end unless its worker is stopped. The budget is not looked at once the last circuit has returned,
-so a run whose results are in is never failed for being late.
+are out or still to be submitted, the run raises ``LimitExceeded``: it stops waiting, cancels the batches
+that have not started, and submits no more. As after a cancellation, a batch that is computing runs to
+its end unless its worker is stopped, and is listed by ``in_flight_keys()`` until then. The budget is not
+looked at once the last circuit has returned, so a run whose results are in is never failed for being late.
 
 How the start is learned depends on the task runner. Prefect's own runners can tell whether a batch is
 running. A Dask future cannot: it looks the same whether its task is queued or computing. There, the
-circuit task writes an event to Dask's event log as it starts, which the scheduler passes on to the
-driver. Every batch also reports with its result how long it was at work, which gives the start in
-hindsight where neither is available. All of it is put on the driver's clock, so the clocks of different
-hosts are never compared.
+circuit task writes an event to Dask's event log as it starts and another when it ends, which the
+scheduler passes on to the driver. Every batch also reports with its result how long it was at work,
+which gives the start in hindsight where neither is available. All of it is put on the driver's clock, so
+the clocks of different hosts are never compared.
 
 .. _algorithms_engines:
 
