@@ -17,6 +17,13 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = ["BackendSpec"]
 
 
+# A circuit whose ``metadata`` has a true value under this key runs gate for gate: it is placed, routed and
+# translated to the gates of its target, and nothing may cancel or merge gates on the way. It is for a
+# circuit whose repetitions are the point, such as pairs of gates that undo each other and are there to
+# collect noise.
+PRESERVE_GATES = "preserve_gates"
+
+
 @dataclass(frozen=True)
 class BackendSpec:
     """How a batch of circuits is to be run.
@@ -36,7 +43,8 @@ class BackendSpec:
             It must be picklable, because it travels to the worker. When set it replaces the generic
             transpile and ``noise_model``: the noise model depends on the layout the routing chose, so it
             is built per circuit by whoever owns the device model. This package never interprets what the
-            hook does.
+            hook does. A circuit marked with :data:`PRESERVE_GATES` is to come back with every one of
+            its gates, translated but neither cancelled nor merged with others.
     """
 
     engine: str = "aer"

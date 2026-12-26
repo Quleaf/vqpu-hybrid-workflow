@@ -808,6 +808,56 @@ def test_run_algorithm_runs_the_grid_in_parallel(prefect_harness, handmade, reco
     assert [step[1] for step in recorder.steps] == ["parse", "bind", "run", "collect"]
 
 
+FOLDED = (
+    'OPENQASM 3.0;\ninclude "stdgates.inc";\ninput float theta;\nqubit[3] q;\nbit[1] c;\nry(theta) q[0];\n'
+    + "cx q[0], q[2];\n" * 6
+    + "h q[1];\nh q[1];\nx q[1];\nx q[1];\n"
+    + "sx q[1];\n" * 30
+    + "c[0] = measure q[0];\n"
+)
+
+
+@needs_importer
+def test_the_circuit_of_the_user_runs_gate_for_gate(prefect_harness):
+    """Pairs that undo each other and long repetitions are what someone writes to see the noise of a device."""
+    import cloudpickle
+
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    line = ((0, 1), (1, 0), (1, 2), (2, 1))
+    target = {"basis_gates": ("rz", "ry", "sx", "x", "cx"), "coupling_map": line}
+    for spec, extra_cx in [(BackendSpec(seed=1), 0), (BackendSpec(seed=1, **target), None)]:
+        ctx = FlowContext(backend=spec, shots=100)
+        with fake_engine({"0": 100}) as engine:
+            run_algorithm("parameter-sweep", one_axis(circuit=FOLDED, sweep=[{**THETA, "points": 3}]), ctx)
+        assert len(engine.circuits) == 3
+        for circuit in engine.circuits:
+            counted = circuit.count_ops()
+            assert counted["x"] == 2 and counted["ry"] == 1
+            assert counted["sx"] + counted.get("h", 0) == 32
+            swapped = counted["cx"] - 6
+            assert swapped == extra_cx if extra_cx is not None else swapped >= 0 and swapped % 3 == 0
+            # the mark is on what the engine gets, so it came through the reader and the binding
+            assert circuit.metadata["preserve_gates"] is True
+            # and it goes to a worker with the circuit
+            assert cloudpickle.loads(cloudpickle.dumps(circuit)).metadata["preserve_gates"] is True
+
+
+@needs_importer
+def test_a_prepare_hook_is_given_circuits_marked_to_keep_their_gates():
+    seen = []
+
+    def hook(circuit, shots):
+        seen.append((circuit.name, circuit.metadata.get("preserve_gates")))
+        return circuit, None
+
+    ctx = FlowContext(backend=BackendSpec(prepare=hook), shots=100)
+    with fake_engine({"0": 100}):
+        SPEC.run(params_of(one_axis(circuit=FOLDED, sweep=[{**THETA, "points": 3}])), ctx)
+    # the check before the first circuit runs, then the circuits themselves
+    assert len(seen) == 4 and all(mark is True for _, mark in seen)
+
+
 @needs_importer
 def test_run_algorithm_of_a_text(prefect_harness, recorder):
     from qbitbridge.algorithms.runner import run_algorithm

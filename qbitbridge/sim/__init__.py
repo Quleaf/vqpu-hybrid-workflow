@@ -16,7 +16,7 @@ its own:
 """
 
 from .run import RunResult, run_circuits
-from .spec import BackendSpec
+from .spec import PRESERVE_GATES, BackendSpec
 from .engines import (
     ENGINE_IDS,
     EngineInfo,
@@ -28,6 +28,7 @@ from .engines import (
 
 __all__ = [
     "ENGINE_IDS",
+    "PRESERVE_GATES",
     "BackendSpec",
     "EngineInfo",
     "EngineRunError",

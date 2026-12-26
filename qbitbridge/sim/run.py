@@ -10,7 +10,9 @@
 * **Hook unset.** The generic path: transpile to ``spec.basis_gates`` /
   ``spec.coupling_map`` when asked to and either is set, otherwise decompose only
   as far as the engine needs, then run everything on one back end built with
-  ``spec.noise_model``.
+  ``spec.noise_model``. The transpile may cancel and merge gates, except in a
+  circuit whose ``metadata["preserve_gates"]`` is true: that one is placed, routed
+  and translated only.
 
 Either way the counts come back keyed by one bitstring per outcome, as wide as
 the circuit has classical bits and with the rightmost character being classical
@@ -29,7 +31,7 @@ from dataclasses import replace, dataclass
 from collections.abc import Mapping, Sequence
 
 from . import engines
-from .spec import BackendSpec
+from .spec import PRESERVE_GATES, BackendSpec
 from .engines import EngineRunError, EngineUnavailable
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -91,7 +93,7 @@ def _gate_names(circuit: Any) -> set[str]:
 
 
 def _decompose_to(circuits: list, basis_gates: Sequence[str], seed: int | None) -> list:
-    """Rewrite the circuits that use a gate outside ``basis_gates``; leave the others alone."""
+    """Rewrite the circuits that use a gate outside ``basis_gates``, gate by gate; leave the others alone."""
     basis = {str(gate) for gate in basis_gates}
     if all(_gate_names(circuit) <= basis for circuit in circuits):
         return circuits
@@ -107,21 +109,53 @@ def _decompose_to(circuits: list, basis_gates: Sequence[str], seed: int | None) 
     ]
 
 
+def _is_on_target(spec: BackendSpec, circuit: Any) -> bool:
+    """True if ``circuit`` can run on the target of ``spec`` as it is, qubit ``i`` being the target's qubit ``i``."""
+    if spec.basis_gates and not _gate_names(circuit) <= set(spec.basis_gates):
+        return False
+    if not spec.coupling_map:
+        return True
+    pairs = set(spec.coupling_map)
+    qubits = {qubit for pair in pairs for qubit in pair}
+    for instruction in circuit.data:
+        on = tuple(circuit.find_bit(qubit).index for qubit in instruction.qubits)
+        if not qubits.issuperset(on) or getattr(instruction.operation, "blocks", ()):
+            return False
+        if len(on) > 1 and instruction.operation.name not in _NON_GATE_OPS and on not in pairs:
+            return False
+    return True
+
+
+def _to_target(spec: BackendSpec, circuit: Any) -> Any:
+    """``circuit`` on the caller's target: placed, routed, translated to its gates and lightly optimised.
+
+    A circuit marked with ``PRESERVE_GATES`` is not optimised, and not touched if it is on the target already.
+    """
+    target = {
+        "basis_gates": list(spec.basis_gates) if spec.basis_gates else None,
+        "coupling_map": [list(edge) for edge in spec.coupling_map] if spec.coupling_map else None,
+        "seed_transpiler": spec.seed,
+    }
+    if not (circuit.metadata or {}).get(PRESERVE_GATES):
+        from qiskit import transpile
+
+        return transpile(circuit, optimization_level=1, **target)
+    if _is_on_target(spec, circuit):
+        return circuit
+    from qiskit.transpiler import generate_preset_pass_manager
+
+    stages = generate_preset_pass_manager(optimization_level=1, **target)
+    # Gates are cancelled and merged in the last stage, but in the first one as well. The first stage of
+    # level 0 has nothing of the kind: it only takes apart what acts on more than two qubits.
+    stages.init = generate_preset_pass_manager(optimization_level=0, **target).init
+    stages.optimization = None
+    return stages.run(circuit)
+
+
 def _generic_transpile(spec: BackendSpec, circuits: list, transpile_to_target: bool) -> list:
     """The stand-alone path: to the caller's target if there is one, else only what a noisy run needs."""
     if transpile_to_target and (spec.basis_gates or spec.coupling_map):
-        from qiskit import transpile
-
-        return [
-            transpile(
-                circuit,
-                basis_gates=list(spec.basis_gates) if spec.basis_gates else None,
-                coupling_map=[list(edge) for edge in spec.coupling_map] if spec.coupling_map else None,
-                optimization_level=1,
-                seed_transpiler=spec.seed,
-            )
-            for circuit in circuits
-        ]
+        return [_to_target(spec, circuit) for circuit in circuits]
     model_basis = getattr(spec.noise_model, "basis_gates", None)
     if model_basis:
         # A noise model is keyed on gate names, so the circuit has to be written in the model's gates
@@ -404,7 +438,10 @@ def run_circuits(
 
     Args:
         spec: the engine, device, noise and target to use.
-        circuits: the circuits, each with its measurements.
+        circuits: the circuits, each with its measurements. One whose ``metadata["preserve_gates"]`` is
+            true runs gate for gate: it is placed, routed and translated to the gates of its target, and
+            no gate is cancelled or merged with another. In stand-alone mode this function sees to it;
+            a ``spec.prepare`` hook is expected to do the same.
         shots: shots per circuit.
         transpile_to_target: in stand-alone mode, transpile to ``spec.basis_gates`` / ``spec.coupling_map``
             when either is set. Pass False for circuits that are already on the target. Ignored when

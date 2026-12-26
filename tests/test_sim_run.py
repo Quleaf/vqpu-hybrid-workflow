@@ -9,6 +9,7 @@ import dataclasses
 import pytest
 
 from qbitbridge.sim import (
+    PRESERVE_GATES,
     RunResult,
     BackendSpec,
     EngineRunError,
@@ -302,6 +303,142 @@ def test_a_noisy_circuit_already_in_the_model_basis_is_not_touched():
     with fake_engine(engine_id="qsimadv") as engine:
         run_circuits(BackendSpec(engine="qsimadv", noise_model=model), [circuit], shots=10)
     assert engine.circuits[0] is circuit
+
+
+# --- a circuit that is to run gate for gate -------------------------------------------------------------
+
+LINE = ((0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (3, 2))
+NATIVE = ("rz", "sx", "x", "cx", "id")
+
+
+def folded(preserve: bool) -> QuantumCircuit:
+    """Nothing but gates that undo each other, and long repetitions: an optimiser leaves next to nothing of it."""
+    circuit = QuantumCircuit(3, 3, name="folded")
+    for _ in range(4):
+        circuit.x(0)
+    for _ in range(40):
+        circuit.sx(2)
+    circuit.rz(0.3, 0)
+    circuit.rz(-0.3, 0)
+    for _ in range(3):
+        circuit.cx(0, 1)
+        circuit.cx(0, 1)
+    circuit.measure(range(3), range(3))
+    if preserve:
+        circuit.metadata = {"preserve_gates": True, "kept": "along"}
+    return circuit
+
+
+def ran(spec: BackendSpec, circuit: QuantumCircuit) -> QuantumCircuit:
+    with fake_engine() as engine:
+        run_circuits(spec, [circuit], shots=10)
+    return engine.circuits[0]
+
+
+def test_a_circuit_marked_to_keep_its_gates_is_only_translated():
+    circuit = folded(preserve=True)
+    for _ in range(2):
+        circuit.h(1)
+    circuit.swap(0, 1)
+    circuit.swap(0, 1)
+    out = ran(BackendSpec(basis_gates=NATIVE, seed=1), circuit)
+    # every h is one sx between two rz, every swap three cx
+    assert out.count_ops() == {"x": 4, "sx": 40 + 2, "rz": 2 + 2 * 2, "cx": 6 + 2 * 3, "measure": 3}
+    assert out.metadata == {"preserve_gates": True, "kept": "along"}
+
+
+def test_a_circuit_marked_to_keep_its_gates_is_placed_and_routed():
+    circuit = folded(preserve=True)
+    for _ in range(4):
+        circuit.cx(0, 2)
+        circuit.cx(1, 2)  # with the pair 0, 1 a triangle, which no line has
+    out = ran(BackendSpec(basis_gates=NATIVE, coupling_map=LINE, seed=1), circuit)
+    pairs = [
+        tuple(out.find_bit(qubit).index for qubit in one.qubits) for one in out.data if one.operation.num_qubits == 2
+    ]
+    assert pairs and set(pairs) <= set(LINE)
+    counted = out.count_ops()
+    assert (counted["x"], counted["sx"], counted["rz"], counted["measure"]) == (4, 40, 2, 3)
+    swaps, rest = divmod(counted["cx"] - 14, 3)
+    assert swaps >= 1 and rest == 0
+
+
+def test_a_coupling_map_alone_leaves_the_gates_as_they_are():
+    circuit = folded(preserve=True)
+    circuit.cx(0, 2)
+    circuit.cx(0, 2)
+    counted = ran(BackendSpec(coupling_map=LINE, seed=1), circuit).count_ops()
+    assert (counted["x"], counted["sx"], counted["rz"], counted["cx"]) == (4, 40, 2, 8)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [{}, {"basis_gates": NATIVE}, {"coupling_map": LINE}, {"basis_gates": NATIVE, "coupling_map": LINE}],
+    ids=["no target", "gates", "map", "both"],
+)
+def test_a_marked_circuit_that_is_on_the_target_already_is_not_transpiled(target):
+    circuit = folded(preserve=True)
+    circuit.barrier()
+    circuit.barrier(0, 2)
+    assert ran(BackendSpec(seed=1, **target), circuit) is circuit
+
+
+@pytest.mark.parametrize("off", ["a pair", "a direction", "a qubit", "a direction in a block"])
+def test_a_marked_circuit_that_the_map_does_not_allow_is_transpiled(off):
+    line = ((0, 1), (1, 2))  # one way only
+    circuit = QuantumCircuit(3, 1, metadata={"preserve_gates": True})
+    for _ in range(10):
+        circuit.sx(0)
+    if off == "a pair":
+        circuit.cx(0, 2)
+    elif off == "a direction":
+        circuit.cx(1, 0)
+    elif off == "a qubit":
+        line = ((1, 2), (2, 3))
+    else:
+        block = QuantumCircuit(2)
+        block.cx(1, 0)
+        circuit.if_test((circuit.clbits[0], 1), block, [0, 1], [])
+    out = ran(BackendSpec(coupling_map=line, seed=1), circuit)
+    assert out is not circuit and out.count_ops()["sx"] == 10
+
+
+def test_gates_are_kept_on_the_way_to_the_gates_of_a_noise_model():
+    circuit = folded(preserve=True)
+    circuit.h(1)
+    circuit.h(1)
+    model = types.SimpleNamespace(basis_gates=["cx", "id", "rz", "sx", "x"])
+    counted = ran(BackendSpec(engine="aer", noise_model=model), circuit).count_ops()
+    assert counted == {"x": 4, "sx": 42, "rz": 6, "cx": 6, "measure": 3}
+
+
+def test_a_circuit_without_the_mark_is_optimised_as_before():
+    from qiskit import transpile
+
+    for metadata in ({}, {"preserve_gates": False}):
+        circuit = folded(preserve=False)
+        circuit.metadata = metadata
+        out = ran(BackendSpec(basis_gates=NATIVE, coupling_map=LINE, seed=1), circuit)
+        assert out == transpile(
+            circuit,
+            basis_gates=list(NATIVE),
+            coupling_map=[list(edge) for edge in LINE],
+            optimization_level=1,
+            seed_transpiler=1,
+        )
+        assert "cx" not in out.count_ops() and "x" not in out.count_ops()
+
+
+def test_the_hook_is_given_the_mark():
+    seen = []
+
+    def hook(circuit, shots):
+        seen.append(circuit.metadata[PRESERVE_GATES])
+        return circuit, None
+
+    circuit = folded(preserve=True)
+    assert ran(BackendSpec(prepare=hook, basis_gates=("rz",)), circuit) is circuit
+    assert seen == [True]
 
 
 # --- hook mode -----------------------------------------------------------------------------------

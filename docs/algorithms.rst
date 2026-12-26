@@ -187,6 +187,10 @@ bit of the circuit and classical bit 0 on the right. With one swept parameter th
 with two, every combination is run and there is one curve per value of the second parameter, which
 may have at most 8 values.
 
+The circuit runs gate for gate. It is placed on the device and translated into its gates, but nothing is
+cancelled or merged on the way, so a gate followed by its inverse, or a long row of the same gate, shows
+the noise it collects.
+
 The text is checked before it becomes a circuit:
 
 * it is OpenQASM 3: a version header, if there is one, says ``OPENQASM 3;``, ``3.0`` or ``3.1``. A
@@ -413,14 +417,20 @@ A ``BackendSpec`` is plain data that survives being pickled and sent to a worker
 ``run_circuits`` works in one of two modes:
 
 * **Without a hook.** Each circuit is transpiled to ``basis_gates`` / ``coupling_map`` when either is
-  set. Otherwise a circuit is decomposed only as far as it must be: to the noise model's gates when
-  there is a noise model (a noise model is keyed on gate names), and to gates the engine accepts.
+  set, with light optimisation. Otherwise a circuit is decomposed only as far as it must be: to the
+  noise model's gates when there is a noise model (a noise model is keyed on gate names), and to gates
+  the engine accepts.
   All circuits then run on one back end built with ``noise_model``.
 * **With a hook.** ``prepare(circuit, shots)`` is called for each circuit and returns the circuit to
   run and the noise model to run it with. The returned circuit runs as it is, and nothing else is
   transpiled. This is for callers that own a device model: the noise model depends on the layout the
   routing chose, so it has to be built per circuit. The hook must be picklable, and an exception it
   raises propagates unchanged.
+
+A circuit whose ``metadata["preserve_gates"]`` is true runs **gate for gate**: it is placed, routed and
+translated to the gates of its target, and no gate is cancelled or merged with another. A circuit that is on
+its target already is not touched. Without a hook ``run_circuits`` sees to this; a ``prepare`` hook gets the
+circuit with its metadata and is expected to do the same.
 
 An engine failure is raised as ``EngineRunError``, which carries the engine's own ``code``,
 ``family``, ``reason`` and ``hint`` when the engine reports them.
@@ -575,6 +585,21 @@ runs circuits with ``ctx.execute`` and returns one value per declared output:
 date. A template that loops, such as a variational algorithm, uses one step per iteration, calls
 ``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``;
 ``qaoa_maxcut.py`` and ``vqe_h2.py`` do this with the optimisers of ``optimizers.py``.
+
+A back end may optimise a circuit on its way to the engine: neighbouring gates that undo each other are
+cancelled and others are merged. That is welcome for most circuits. It defeats one whose repetitions are
+the point, such as gates followed by their inverses that are there to collect noise, a long row of one gate
+that shows how its error adds up, or anything a user wrote gate by gate. Mark such a circuit before it is
+executed:
+
+.. code-block:: python
+
+   from qbitbridge.sim import PRESERVE_GATES
+
+   circuit.metadata = {**(circuit.metadata or {}), PRESERVE_GATES: True}
+
+It is then still placed, routed and translated, so every gate becomes one or more gates of the device, and
+swaps can be added, but none is dropped. The parameter sweep marks every circuit it runs.
 
 ``ctx.check_circuit(circuit, shots)`` makes sure that a circuit can run before anything is submitted. When
 the back end has a ``prepare`` hook, it calls the hook as a worker will and lets its exception through:

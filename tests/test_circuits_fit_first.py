@@ -81,9 +81,11 @@ def test_the_largest_circuit_is_checked_at_the_most_shots_of_the_run(template, r
     values, names, shots = RUNS[template]
     asked = []
     ran_when_asked = []
+    marked = set()
 
     def hook(circuit, shots):
         asked.append((circuit.name, circuit.size(), shots))
+        marked.add((circuit.metadata or {}).get("preserve_gates", False))
         ran_when_asked.append(ctx.usage["circuits"])
         return circuit, None
 
@@ -98,6 +100,8 @@ def test_the_largest_circuit_is_checked_at_the_most_shots_of_the_run(template, r
     assert len(ran) == len(engine.circuits) == ctx.usage["circuits"]
     assert {at for _, _, at in checked} == {shots} == {max(at for _, _, at in ran)}
     assert max(size for _, size, _ in checked) == max(size for _, size, _ in ran)
+    # Only a circuit that the user wrote runs gate for gate. The others are for a transpiler to improve.
+    assert marked == {template == "parameter-sweep"}
 
 
 @pytest.mark.parametrize("ansatz, depth", [("ucc", 1), ("hardware-efficient", 3)])

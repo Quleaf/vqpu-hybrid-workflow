@@ -11,6 +11,11 @@ Bit order follows Qiskit throughout: the rightmost character of the observed
 bitstring is classical bit 0, the first classical bit the circuit declares, and
 measured bitstrings are written the same way.
 
+The circuit runs gate for gate. It is placed on a device and translated into the
+device's gates like any other, but no gate is cancelled or merged with another
+(``PRESERVE_GATES`` in :mod:`qbitbridge.sim`), so repeated gates collect the noise
+their author meant them to.
+
 The circuit text comes from whoever starts the run, so it is held to a few rules
 before it becomes a circuit (see :mod:`qbitbridge.algorithms.circuit_text`), and
 it is read, and its parameters are set, in a process of its own that is stopped
@@ -143,7 +148,8 @@ class ParameterSweepParams(pydantic.BaseModel):
         description=(
             "The circuit as OpenQASM 3 source, of at most 20 000 characters. It declares each free "
             'parameter with a line such as "input float theta;" and must measure at least one qubit '
-            'into a classical bit. The only file it may include is "stdgates.inc".'
+            'into a classical bit. The only file it may include is "stdgates.inc". It runs gate for gate: '
+            "gates that undo each other are not cancelled."
         ),
         examples=[
             (

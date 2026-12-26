@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
 from dataclasses import dataclass
 from collections.abc import Mapping, Iterator, Sequence
 
+from qbitbridge.sim import PRESERVE_GATES
+
 from .base import ParamError
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -677,6 +679,9 @@ def convert_text(source: str) -> QuantumCircuit:
 def bind_circuit(circuit: QuantumCircuit, values: Mapping[str, float], name: str | None = None) -> QuantumCircuit:
     """A copy of ``circuit`` in which every parameter named in ``values`` has its number.
 
+    The copy is marked to run gate for gate (see ``PRESERVE_GATES`` in :mod:`qbitbridge.sim`): whoever wrote
+    the text may have repeated gates to see what the noise of the device makes of them.
+
     Raises:
         ParamError: the circuit cannot be worked out at these values, for example because it divides
             by a parameter that is zero here.
@@ -690,4 +695,5 @@ def bind_circuit(circuit: QuantumCircuit, values: Mapping[str, float], name: str
         raise ParamError(f"the circuit cannot be worked out at {at}: {plain_message(error)}") from None
     if name is not None:
         bound.name = name
+    bound.metadata = {**(bound.metadata or {}), PRESERVE_GATES: True}
     return bound
