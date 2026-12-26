@@ -37,6 +37,10 @@ The templates that ship with QBitBridge are:
      - search
      - Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
        success probability with the ideal curve.
+   * - ``qpe``
+     - phase
+     - Estimates the phase of a phase gate; runs one size of counting register or a range of them and
+       shows the error shrinking as counting qubits are added.
 
 .. note::
 
@@ -57,6 +61,7 @@ Running a template from the command line
    python -m qbitbridge.algorithms run grover \
        --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
        --shots 2000 --seed 7 --out grover.json
+   python -m qbitbridge.algorithms run qpe --params '{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'
 
 ``run`` prints each step as it happens on standard error and writes one JSON object, to the file
 named by ``--out`` or to standard output:

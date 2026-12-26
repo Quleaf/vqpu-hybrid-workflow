@@ -210,6 +210,7 @@ python -m qbitbridge.algorithms run bernstein-vazirani --params '{"secret": "101
 python -m qbitbridge.algorithms run grover \
     --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
     --engine aer --device CPU --shots 2000 --seed 7 --out grover.json
+python -m qbitbridge.algorithms run qpe --params '{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'
 
 # the same, with the circuits on the workers of a cluster specification
 python -m qbitbridge.algorithms run grover --params '{"num_qubits": 10, "marked": ["1011001110"]}' \
