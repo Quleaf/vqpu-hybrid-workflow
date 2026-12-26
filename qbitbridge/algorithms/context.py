@@ -173,6 +173,9 @@ class FlowContext:
         usage: ``{"circuits": int, "shots": int, "engine_seconds": float}``, kept up to date by :meth:`execute`.
         engine_info: what the engine said about itself the last time :meth:`execute` ran something:
             ``{"id", "version", "device", "precision", ...}``. Empty until then.
+        flow_run_id: the id of the Prefect flow run that executes this run, as a string. None until
+            ``run_algorithm`` has started the flow; it is set before the template's first step, so
+            a reporter can read it as soon as it is called.
     """
 
     backend: BackendSpec
@@ -183,6 +186,7 @@ class FlowContext:
     usage: dict = field(default_factory=_new_usage)
 
     engine_info: dict = field(default_factory=dict, init=False)
+    flow_run_id: str | None = field(default=None, init=False)
     _seq: int = field(default=0, init=False, repr=False)
     _open_steps: list = field(default_factory=list, init=False, repr=False)
     _run_limits: Limits | None = field(default=None, init=False, repr=False)

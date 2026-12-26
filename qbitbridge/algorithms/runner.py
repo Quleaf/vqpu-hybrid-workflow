@@ -17,6 +17,7 @@ from dataclasses import field, dataclass
 import pydantic
 from prefect import flow
 from prefect.states import Cancelled
+from prefect.runtime import flow_run
 
 from .base import (
     OutputError,
@@ -69,6 +70,7 @@ def _algorithm_flow(
 ) -> Any:
     """The body of every template's flow. All parameters but ``token`` are there for the flow-run record."""
     run = _RUNS[token]
+    run.ctx.flow_run_id = str(flow_run.id) if flow_run.id else None
     try:
         outputs = _checked_outputs(run.spec, run.spec.run(run.params, run.ctx))
         for key, value in outputs.items():
@@ -95,7 +97,8 @@ def run_algorithm(
     The steps are: validate the parameters, ask the template for its plan, check the plan against the
     limits in effect (``ctx.limits``, or the template's own when that is None), then run the template
     as a Prefect flow named ``qbitbridge-<id>``. Every output is checked against its declared type and
-    sent to the reporter before it is returned. Use one :class:`FlowContext` per call.
+    sent to the reporter before it is returned. Use one :class:`FlowContext` per call; while the flow
+    runs, ``ctx.flow_run_id`` holds the id of its Prefect flow run.
 
     The flow blocks the calling thread until the run ends; call it from a worker thread when the
     caller has an event loop to keep alive.

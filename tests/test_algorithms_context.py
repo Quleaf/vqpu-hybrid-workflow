@@ -79,6 +79,7 @@ def test_defaults_match_the_contract():
     assert ctx.is_cancelled() is False
     assert ctx.limits is None
     assert ctx.usage == {"circuits": 0, "shots": 0, "engine_seconds": 0.0}
+    assert ctx.flow_run_id is None
     assert [f.name for f in dataclasses.fields(FlowContext) if f.init] == [
         "backend",
         "shots",

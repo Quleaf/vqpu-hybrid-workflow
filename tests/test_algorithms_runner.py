@@ -59,6 +59,8 @@ def probe_run(params: ProbeParams, ctx: FlowContext) -> dict:
     SEEN["in_flow"] = flow_context is not None
     SEEN["task_runner"] = type(flow_context.task_runner).__name__ if flow_context else None
     SEEN["flow_name"] = flow_context.flow.name if flow_context else None
+    SEEN["flow_run_id"] = str(flow_context.flow_run.id) if flow_context else None
+    SEEN["flow_run_id_on_context"] = ctx.flow_run_id
     SEEN["limits"] = ctx._limits_in_effect()
 
     with ctx.step("build", "Build", width=params.width):
@@ -163,9 +165,11 @@ def test_the_context_limits_replace_the_template_limits(recorder):
 
 
 def test_a_cancelled_run_does_not_start(recorder):
+    ctx = context(recorder, is_cancelled=lambda: True)
     with fake_engine() as engine, pytest.raises(RunCancelled):
-        run_algorithm("probe", {}, context(recorder, is_cancelled=lambda: True))
+        run_algorithm("probe", {}, ctx)
     assert engine.calls == [] and recorder.events == [] and "in_flow" not in SEEN
+    assert ctx.flow_run_id is None  # no flow was started, so there is no flow run to name
 
 
 # --- running ---------------------------------------------------------------------------------------
@@ -188,10 +192,24 @@ def test_a_run_returns_validated_outputs_and_reports_them(prefect_harness, recor
     assert ctx.usage["circuits"] == 3 and ctx.usage["shots"] == 30
 
 
-def test_the_template_runs_inside_a_prefect_flow_named_after_it(prefect_harness):
+def test_the_template_runs_inside_a_prefect_flow_named_after_it(prefect_harness, recorder):
+    import uuid
+
+    seen_by_reporter = []
+
+    class IdReadingReporter(type(recorder)):
+        def step_started(self, seq, key, title, kind, detail):
+            seen_by_reporter.append(ctx.flow_run_id)
+
+    ctx = context(IdReadingReporter())
+    assert ctx.flow_run_id is None
     with fake_engine():
-        run_algorithm("probe", {}, context())
+        run_algorithm("probe", {}, ctx)
     assert SEEN["in_flow"] is True
+    # the caller can tell which Prefect flow run this was: during the run, from the first step on, and after it
+    assert ctx.flow_run_id == SEEN["flow_run_id"] == SEEN["flow_run_id_on_context"]
+    assert str(uuid.UUID(ctx.flow_run_id)) == ctx.flow_run_id
+    assert seen_by_reporter == [ctx.flow_run_id] * 3
     assert SEEN["flow_name"] == "qbitbridge-probe"
     assert SEEN["task_runner"] == "ThreadPoolTaskRunner"
 
