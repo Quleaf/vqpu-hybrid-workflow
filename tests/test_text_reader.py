@@ -335,6 +335,23 @@ def test_setting_the_parameters_does_not_hold_the_caller_up_either(monkeypatch):
     assert watcher.longest < 1.0
 
 
+def test_loading_many_large_circuits_lets_other_threads_in_between(monkeypatch):
+    """Loading one takes milliseconds and holds the interpreter lock; hundreds in a row must not add up."""
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(8)
+    for number in range(16_000):
+        circuit.x(number % 8)
+    content, _ = text_reader._dump(circuit, False)
+    answer = [(text_reader._SHOWN, b"{}"), *[(text_reader._CIRCUIT, content)] * 256]
+    monkeypatch.setattr(text_reader, "_ask", lambda *request: answer)
+    with Watcher() as watcher:
+        started = time.monotonic()
+        assert len(text_reader.read_bound("", [{}] * 256).circuits) == 256
+        took = time.monotonic() - started
+    assert watcher.longest < took / 4
+
+
 def test_a_text_that_takes_too_long_is_not_remembered_as_refused(monkeypatch, processes):
     monkeypatch.setattr(text_reader, "READ_SECONDS", 0.5)
     for _ in range(2):
