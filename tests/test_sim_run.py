@@ -60,6 +60,21 @@ def alternating_noise_hook(circuit, shots):
     return circuit.copy(name=f"prepared-{circuit.name}"), model
 
 
+_DEVICE_NOISE: dict = {}
+
+
+def noisy_device_hook(circuit, shots):
+    """A small 'device': its gates are rz, sx, x and cx, and every cx is strongly depolarising."""
+    from qiskit import transpile
+    from qiskit_aer import noise
+
+    if "model" not in _DEVICE_NOISE:
+        model = noise.NoiseModel(basis_gates=["rz", "sx", "x", "cx"])
+        model.add_all_qubit_quantum_error(noise.depolarizing_error(0.2, 2), ["cx"])
+        _DEVICE_NOISE["model"] = model
+    return transpile(circuit, basis_gates=["rz", "sx", "x", "cx"], optimization_level=0), _DEVICE_NOISE["model"]
+
+
 class DeviceRefusal(Exception):
     pass
 
@@ -224,12 +239,11 @@ def test_hook_noise_model_replaces_the_spec_noise_model():
         result = run_circuits(BackendSpec(prepare=alternating_noise_hook, noise_model=ignored_model), circuits, 10)
 
     # one back end per noise model the hook returned, each given the circuits prepared for it
-    by_model = {call.spec.noise_model.name: [c.name for c in call.circuits] for call in engine.calls}
     merged: dict = {}
     for call in engine.calls:
         merged.setdefault(call.spec.noise_model.name, []).extend(c.name for c in call.circuits)
     assert merged == {"noise-a": ["prepared-c0", "prepared-c2"], "noise-b": ["prepared-c1", "prepared-c3"]}
-    assert set(by_model) == {"noise-a", "noise-b"}
+    assert sorted(spec.noise_model.name for spec in engine.specs) == ["noise-a", "noise-b"]
     assert all(spec.prepare is None for spec in engine.specs)
     # and the counts still come back in input order
     assert result.counts == [{f"prepared-c{i}": 10} for i in range(4)]
@@ -426,14 +440,17 @@ def test_real_engine_transpiles_to_basis_gates(sim_spec):
 
 
 @pytest.mark.sim
-def test_real_engine_runs_a_gate_outside_its_native_set(sim_spec):
-    # a five-qubit multi-controlled X, which neither engine is handed gate by gate
-    circuit = QuantumCircuit(5, 5)
+def test_real_engine_runs_gates_outside_its_native_set(sim_spec):
+    # a multi-controlled X on five qubits and an iSWAP: between them, each engine meets a gate it
+    # has to have decomposed before it can run the circuit
+    circuit = QuantumCircuit(7, 7)
     circuit.x(range(4))
-    circuit.mcx([0, 1, 2, 3], 4)
-    circuit.measure(range(5), range(5))
+    circuit.mcx([0, 1, 2, 3], 4)  # all four controls are 1 -> qubit 4 flips to 1
+    circuit.x(5)
+    circuit.iswap(5, 6)  # moves the 1 from qubit 5 to qubit 6
+    circuit.measure(range(7), range(7))
     (counts,) = run_circuits(sim_spec, [circuit], shots=100).counts
-    assert counts == {"11111": 100}
+    assert counts == {"1011111": 100}
 
 
 @pytest.mark.sim
@@ -457,8 +474,35 @@ def test_real_engine_with_a_noise_model(sim_spec):
 
 @pytest.mark.sim
 def test_real_engine_failure_is_an_engine_run_error(sim_spec):
-    unmeasured = QuantumCircuit(2)
-    unmeasured.h(0)
+    from qiskit.circuit import Parameter
+
+    # a circuit with a parameter that was never given a value cannot be simulated by either engine
+    unbound = QuantumCircuit(1, 1)
+    unbound.rx(Parameter("theta"), 0)
+    unbound.measure(0, 0)
     with pytest.raises(EngineRunError) as caught:
-        run_circuits(sim_spec, [unmeasured], shots=10)
+        run_circuits(sim_spec, [unbound], shots=10)
     assert caught.value.reason
+    assert caught.value.hint == "" or isinstance(caught.value.hint, str)
+
+
+@pytest.mark.sim
+def test_real_engine_runs_what_the_hook_returns_with_the_noise_model_it_returns(sim_spec):
+    pytest.importorskip("qiskit_aer")
+    shots = 2000
+    options = dict(sim_spec.options)
+    if sim_spec.engine == "qsimadv":
+        options["sampling_mode"] = "per_trajectory"
+
+    ideal = run_circuits(dataclasses.replace(sim_spec, prepare=recording_hook, seed=8), [ghz(3)], shots)
+    assert set(ideal.counts[0]) <= {"000", "111"} and ideal.metadata["noisy"] is False
+
+    spec = dataclasses.replace(sim_spec, prepare=noisy_device_hook, seed=8, options=options)
+    noisy = run_circuits(spec, [ghz(3), ghz(3)], shots)
+    assert noisy.metadata["noisy"] is True
+    for counts in noisy.counts:
+        assert sum(counts.values()) == shots
+        leaked = shots - counts.get("000", 0) - counts.get("111", 0)
+        assert 0.05 * shots < leaked < 0.6 * shots
+    # two circuits, two seeds: the samples differ
+    assert noisy.counts[0] != noisy.counts[1]
