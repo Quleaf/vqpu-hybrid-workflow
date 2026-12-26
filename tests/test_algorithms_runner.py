@@ -292,11 +292,22 @@ def test_cancellation_raised_by_the_template_comes_out_as_run_cancelled(prefect_
 
 
 def test_cancellation_during_execute_comes_out_as_run_cancelled(prefect_harness, recorder):
-    with fake_engine() as engine:
+    import threading
+
+    # The template runs two batches at a time. Neither of the first two returns before both are in
+    # the engine, so the flag (two engine calls) is up before execute() gets a batch back, and the
+    # other four are never submitted.
+    both_computing = threading.Barrier(2, timeout=60)
+
+    def counts(circuit, shots, seed):
+        both_computing.wait()
+        return {"00": shots}
+
+    with fake_engine(counts) as engine:
         ctx = context(recorder, is_cancelled=lambda: len(engine.calls) >= 2)
         with pytest.raises(RunCancelled):
             run_algorithm("probe", {"copies": 6}, ctx)
-    assert len(engine.calls) == 2
+    assert sorted(circuit.name for circuit in engine.circuits) == ["probe-0", "probe-1"]
     assert recorder.steps == [(1, "build", "classical", "completed"), (2, "run", "circuits", "cancelled")]
 
 

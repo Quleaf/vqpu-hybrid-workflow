@@ -467,9 +467,8 @@ def gathering(expected: int):
             state["now"] += 1
             state["peak"] = max(state["peak"], state["now"])
             changed.notify_all()
-            changed.wait_for(lambda: state["peak"] >= expected, timeout=3)
-        time.sleep(0.02)
-        with changed:
+            # generous: it only runs out if the batches do not overlap at all
+            changed.wait_for(lambda: state["peak"] >= expected, timeout=60)
             state["now"] -= 1
         return name_as_counts(circuit, shots, seed)
 
@@ -512,14 +511,22 @@ def test_flow_cancellation_before_submitting(prefect_harness):
 
 
 def test_flow_cancellation_between_batches(prefect_harness):
-    with fake_engine(name_as_counts, delay=0.05) as engine:
+    # Neither of the first two batches returns before both are in the engine. So by the time
+    # execute() gets a batch back, the flag (two engine calls) is up, and it submits no third.
+    both_computing = threading.Barrier(2, timeout=60)
+
+    def counts(circuit, shots, seed):
+        both_computing.wait()
+        return name_as_counts(circuit, shots, seed)
+
+    with fake_engine(counts) as engine:
         ctx = FlowContext(
             BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=2), limits=limits(max_parallel=2)
         )
         with pytest.raises(RunCancelled):
             run_in_flow(lambda: ctx.execute(circuits(8)))
-    # the two batches in flight when the flag flipped are all that ever started
-    assert len(engine.calls) == 2
+    # the two batches in flight when the flag flipped are all that was ever submitted
+    assert sorted(circuit.name for circuit in engine.circuits) == ["c0", "c1"]
     assert ctx.usage["circuits"] <= 2
 
 
