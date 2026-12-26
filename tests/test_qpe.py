@@ -24,6 +24,7 @@ from qbitbridge.algorithms.base import (
     validate_params,
 )
 from qbitbridge.algorithms.context import FlowContext
+from qbitbridge.algorithms.outputs import circuit_value
 from qbitbridge.algorithms.registry import get_algorithm
 
 pytest.importorskip("qiskit")
@@ -350,6 +351,8 @@ def test_inverse_qft_is_the_library_transform_without_swaps_on_the_register_read
         return sorted(gates), before_hadamard
 
     library = synth_qft_full(num_qubits, do_swaps=False, inverse=True)
+    if set(library.count_ops()) - {"h", "cp"}:
+        pytest.skip("this Qiskit builds its transform from other gates; there is nothing to compare gate by gate")
     built = qpe.build_inverse_qft(num_qubits)
     assert canonical(built, lambda qubit: qubit) == canonical(library, lambda qubit: num_qubits - 1 - qubit)
     if num_qubits > 1:
@@ -542,9 +545,8 @@ def test_run_with_one_size_executes_one_circuit(recorder):
         {"name": "resolution", "x": [4], "y": [0.03125]},
     ]
     assert outputs["circuit"]["num_qubits"] == 5
-    assert outputs["circuit"]["depth"] == qpe.build_circuit(ASYMMETRIC_PHASE, 4).depth()
-    assert outputs["circuit"]["qasm3"].startswith("OPENQASM 3")
-    assert "c[3] = measure q[0];" in outputs["circuit"]["qasm3"]
+    assert outputs["circuit"] == circuit_value(qpe.build_circuit(ASYMMETRIC_PHASE, 4))
+    assert outputs["circuit"] == circuit_value(engine.circuits[0])
     assert recorder.steps == [
         (1, "build", "classical", "completed"),
         (2, "run", "circuits", "completed"),
