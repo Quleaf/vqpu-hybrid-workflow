@@ -62,7 +62,8 @@ class RunResult:
         metadata: further facts about the run and about the process that ran it, which on a cluster is
             a worker and not the caller: ``hostname``, ``qiskit_version`` (the Qiskit that process
             imported, or None), ``batch_job_id`` (the Slurm job it runs in, or None outside one),
-            ``method``, ``noisy``, and ``sampling_mode`` for ``qsimadv``.
+            ``method``, ``noisy``, and for ``qsimadv`` ``sampling_mode``, ``trajectories`` and
+            ``dispatch_path``.
     """
 
     counts: list[dict[str, int]]
@@ -290,6 +291,22 @@ def _reported_run_info(job: Any) -> dict:
         return {}
 
 
+def _sampling_facts(reported: dict, asked: str | None, shots: int) -> dict:
+    """How a qsimadv run drew its shots: the mode in force, and the facts behind it.
+
+    The simulator labels a run ``average`` whenever it did not need the option, also on routes that
+    run one noise trajectory per shot whatever was asked (a Clifford circuit on the tableau). A
+    caller who asked for ``per_trajectory`` and got one trajectory per shot got what they asked for,
+    so that is what is reported; ``trajectories`` and ``dispatch_path`` are the simulator's own words.
+    """
+    trajectories = reported.get("trajectories")
+    mode = reported.get("sampling_mode") or asked or "average"
+    if asked == "per_trajectory" and (trajectories in (None, shots) or not reported.get("noise_present", True)):
+        mode = asked
+    facts = {key: reported[key] for key in ("trajectories", "dispatch_path") if reported.get(key) is not None}
+    return {"sampling_mode": mode, **facts}
+
+
 def _execute(
     engine: str, backend: Any, circuits: list, shots: int, seeds: list[int] | None
 ) -> tuple[list[dict[str, int]], float, dict]:
@@ -397,7 +414,7 @@ def run_circuits(
         "noisy": any(noise_model is not None for noise_model, _, _ in groups),
     }
     if spec.engine == "qsimadv":
-        metadata["sampling_mode"] = reported.get("sampling_mode") or spec.options.get("sampling_mode") or "average"
+        metadata.update(_sampling_facts(reported, spec.options.get("sampling_mode"), shots))
 
     return RunResult(
         counts=counts,
