@@ -186,3 +186,36 @@ def test_a_spec_that_breaks_the_contract_is_refused(clean_registry, changes, com
 def test_register_wants_an_algorithm_spec():
     with pytest.raises(TypeError):
         registry.register({"id": "x"})
+
+
+def test_first_use_from_several_threads_at_once_finds_the_built_in_templates():
+    import sys
+    import textwrap
+    import subprocess
+
+    code = textwrap.dedent("""
+        import threading
+        from qbitbridge.algorithms import registry
+
+        start = threading.Barrier(8)
+        failures = []
+
+        def look_up():
+            start.wait()
+            try:
+                registry.get_algorithm("grover")
+                assert len(registry.catalogue()) >= 2
+            except BaseException as error:
+                failures.append(repr(error))
+
+        threads = [threading.Thread(target=look_up) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not failures, failures
+        print("ok")
+        """)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("ok")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import typing
 import importlib
+import threading
 
 import pydantic
 
@@ -22,6 +23,7 @@ _BUILTIN_MODULES: tuple[str, ...] = ("bernstein_vazirani", "grover")
 
 _REGISTRY: dict[str, AlgorithmSpec] = {}
 _builtins_loaded = False
+_load_lock = threading.RLock()
 
 _ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -97,9 +99,14 @@ def _load_builtins() -> None:
     global _builtins_loaded
     if _builtins_loaded:
         return
-    _builtins_loaded = True  # set first: the template modules call register() while they import
-    for module in _BUILTIN_MODULES:
-        importlib.import_module(f"{__package__}.{module}")
+    # Several runs may start at once in one process: whoever arrives while the templates are still
+    # being imported waits here instead of reading a half-filled registry.
+    with _load_lock:
+        if _builtins_loaded:
+            return
+        for module in _BUILTIN_MODULES:
+            importlib.import_module(f"{__package__}.{module}")
+        _builtins_loaded = True
 
 
 def register(spec: AlgorithmSpec) -> AlgorithmSpec:
