@@ -44,7 +44,7 @@ def test_list_json_is_the_catalogue():
     assert proc.returncode == 0, proc.stderr
     listed = json.loads(proc.stdout)
     assert listed == catalogue()
-    assert [entry["id"] for entry in listed] == ["bernstein-vazirani", "grover"]
+    assert [entry["id"] for entry in listed] == ["bernstein-vazirani", "grover", "qaoa-maxcut"]
     for entry in listed:
         assert {"params_schema", "outputs", "limits"} <= set(entry)
 
