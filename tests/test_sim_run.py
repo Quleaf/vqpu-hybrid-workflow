@@ -15,6 +15,7 @@ from qbitbridge.sim import (
     EngineUnavailable,
     run_circuits,
 )
+from qbitbridge.sim.run import _sampling_facts
 from qbitbridge.sim.testing import fake_engine
 
 qiskit = pytest.importorskip("qiskit")
@@ -392,6 +393,30 @@ def test_a_missing_executable_at_run_time_is_unavailable():
         with pytest.raises(EngineUnavailable) as caught:
             run_circuits(BackendSpec(engine="qsimadv"), [bell()], shots=10)
     assert "/private/build" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "reported, asked, expected",
+    [
+        # a Clifford circuit: the tableau runs one trajectory per shot but keeps the label "average"
+        ({"noise_present": True, "trajectories": 100, "sampling_mode": "average"}, "per_trajectory", "per_trajectory"),
+        (
+            {"noise_present": True, "trajectories": 100, "sampling_mode": "per_trajectory"},
+            "per_trajectory",
+            "per_trajectory",
+        ),
+        # asked for one per shot and did not get it: the simulator's word stands
+        ({"noise_present": True, "trajectories": 1060, "sampling_mode": "average"}, "per_trajectory", "average"),
+        ({"noise_present": True, "trajectories": 1060, "sampling_mode": "average"}, None, "average"),
+        ({"noise_present": False, "trajectories": 1, "sampling_mode": "average"}, "per_trajectory", "per_trajectory"),
+        ({}, "per_trajectory", "per_trajectory"),
+        ({}, None, "average"),
+    ],
+)
+def test_sampling_facts_say_what_ran(reported, asked, expected):
+    facts = _sampling_facts(reported, asked, 100)
+    assert facts["sampling_mode"] == expected
+    assert facts.get("trajectories") == reported.get("trajectories")
 
 
 def test_qsimadv_metadata_reports_the_sampling_mode():
