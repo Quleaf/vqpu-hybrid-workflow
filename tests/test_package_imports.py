@@ -18,7 +18,9 @@ OPTIONAL_SUBMODULES = {
 
 def run_python(code: str) -> subprocess.CompletedProcess:
     """Run ``code`` in a fresh interpreter, so nothing imported by this test session leaks in."""
-    return subprocess.run([sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=300)
+    return subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=300, check=False
+    )
 
 
 @pytest.mark.parametrize("name", REQUIRED_SUBMODULES)
@@ -72,7 +74,7 @@ def test_unknown_attribute_raises_attribute_error():
     import qbitbridge
 
     with pytest.raises(AttributeError, match="no_such_thing"):
-        qbitbridge.no_such_thing
+        getattr(qbitbridge, "no_such_thing")
 
 
 def test_from_import_of_submodule_names_still_works():

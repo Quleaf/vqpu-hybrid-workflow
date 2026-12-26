@@ -512,8 +512,8 @@ def test_engine_native_unroll_is_decided_from_what_the_back_end_lists():
     from qbitbridge.sim.run import _engine_native
 
     class Configuration:
-        basis_gates = ["h", "cx", "mcx"]
-        custom_instructions = ["save_statevector", "if_else"]
+        basis_gates = ("h", "cx", "mcx")
+        custom_instructions = ("save_statevector", "if_else")
 
     class Backend:
         def configuration(self):

@@ -5,6 +5,7 @@ import sys
 import json
 import types
 import pickle
+from typing import ClassVar
 
 import pytest
 
@@ -22,7 +23,7 @@ from qbitbridge.sim import (
 class RecordingSimulator:
     """Stands in for an ``AerSimulator`` class: remembers how it was constructed."""
 
-    instances: list = []
+    instances: ClassVar[list] = []
 
     def __init__(self, **options):
         self.options = options
@@ -40,7 +41,7 @@ def fake_aer(monkeypatch):
     """A stand-in ``qiskit_aer`` module."""
 
     class Simulator(RecordingSimulator):
-        instances: list = []
+        instances: ClassVar[list] = []
 
     module = types.SimpleNamespace(AerSimulator=Simulator, __version__="9.9.9")
     monkeypatch.setitem(sys.modules, "qiskit_aer", module)
@@ -56,7 +57,7 @@ def fake_qsimadv(monkeypatch):
     """A stand-in ``qsimadv_aer`` module whose executable is 'found' in a GPU build directory."""
 
     class Simulator(RecordingSimulator):
-        instances: list = []
+        instances: ClassVar[list] = []
 
     module = types.SimpleNamespace(
         AerSimulator=Simulator,
