@@ -122,7 +122,9 @@ def _engine_native(spec: BackendSpec, backend: Any, circuits: list) -> list:
     if spec.engine != "aer":
         return circuits
     try:
-        native = {str(gate) for gate in backend.configuration().basis_gates}
+        configuration = backend.configuration()
+        native = {str(gate) for gate in configuration.basis_gates}
+        native |= {str(name) for name in getattr(configuration, "custom_instructions", None) or ()}
     except Exception:
         return circuits
     if all(_gate_names(circuit) <= native for circuit in circuits):

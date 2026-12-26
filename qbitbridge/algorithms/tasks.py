@@ -5,7 +5,7 @@ submits this task to the flow's task runner. Under Prefect's default runner it
 runs in a thread of the driver; under a ``DaskTaskRunner`` it runs on a Dask
 worker, which receives the back-end spec and the circuits by pickle.
 
-This is the only module besides ``runner`` that imports Prefect.
+Only this module and ``runner`` import Prefect when they are imported.
 """
 
 from __future__ import annotations

@@ -506,3 +506,23 @@ def test_real_engine_runs_what_the_hook_returns_with_the_noise_model_it_returns(
         assert 0.05 * shots < leaked < 0.6 * shots
     # two circuits, two seeds: the samples differ
     assert noisy.counts[0] != noisy.counts[1]
+
+
+def test_engine_native_unroll_is_decided_from_what_the_back_end_lists():
+    from qbitbridge.sim.run import _engine_native
+
+    class Configuration:
+        basis_gates = ["h", "cx", "mcx"]
+        custom_instructions = ["save_statevector", "if_else"]
+
+    class Backend:
+        def configuration(self):
+            return Configuration()
+
+    circuits = [bell(), ghz(3)]
+    # every gate is one the back end lists: the very same circuits come back, untouched
+    assert _engine_native(BackendSpec(), Backend(), circuits) is circuits
+    # the other engine decomposes for itself, so nothing is done for it here
+    assert _engine_native(BackendSpec(engine="qsimadv"), Backend(), circuits) is circuits
+    # a back end that cannot say what it takes is left to refuse the circuit itself
+    assert _engine_native(BackendSpec(), object(), circuits) is circuits
