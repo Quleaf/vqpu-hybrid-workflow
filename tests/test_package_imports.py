@@ -99,19 +99,86 @@ def test_importing_qbitbridge_alone_does_not_import_prefect():
     assert proc.returncode == 0, proc.stderr
 
 
-@pytest.mark.parametrize("package", ["qbitbridge.sim"])
-def test_subpackage_imports_with_prefect_unimportable(package):
+@pytest.mark.parametrize(
+    "package, needs_prefect",
+    [
+        ("qbitbridge.sim", []),
+        ("qbitbridge.sim.testing", []),
+        ("qbitbridge.algorithms", ["run_algorithm"]),  # the one name that runs a flow
+    ],
+)
+def test_subpackage_imports_with_prefect_unimportable(package, needs_prefect):
     proc = run_python(f"""
         import sys
         for blocked in ("prefect", "prefect_dask", "dask", "distributed", "dask_jobqueue"):
             sys.modules[blocked] = None      # makes "import <blocked>" raise ImportError
         import {package} as package
-        public = [name for name in package.__all__]
+        public = [name for name in package.__all__ if name not in {needs_prefect!r}]
         assert public
         for name in public:
             getattr(package, name)
         assert sys.modules["prefect"] is None
+        for name in {needs_prefect!r}:
+            try:
+                getattr(package, name)
+            except ImportError:
+                continue
+            raise AssertionError(name + " was expected to need Prefect")
         print("ok")
+        """)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("ok")
+
+
+def test_catalogue_needs_neither_prefect_nor_a_simulator():
+    proc = run_python("""
+        import sys
+        for blocked in ("prefect", "prefect_dask", "dask", "distributed", "qiskit", "qiskit_aer", "qsimadv_aer"):
+            sys.modules[blocked] = None
+        from qbitbridge.algorithms import catalogue, get_algorithm, validate_params
+        entries = catalogue()
+        assert [entry["id"] for entry in entries] == ["bernstein-vazirani", "grover"], entries
+        spec = get_algorithm("grover")
+        params = validate_params(spec, {"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 3}})
+        plan = spec.plan(params)
+        assert (plan.num_qubits, plan.num_circuits, plan.iterations) == (4, 3, 0)
+        print("ok")
+        """)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().endswith("ok")
+
+
+def test_pure_builders_and_a_run_outside_a_flow_work_with_prefect_unimportable():
+    pytest.importorskip("qiskit")
+    proc = run_python("""
+        import sys
+        for blocked in ("prefect", "prefect_dask", "dask", "distributed", "dask_jobqueue"):
+            sys.modules[blocked] = None
+        from qbitbridge.sim import BackendSpec
+        from qbitbridge.sim.testing import fake_engine
+        from qbitbridge.algorithms import FlowContext, validate_params
+        from qbitbridge.algorithms import grover, bernstein_vazirani as bv
+
+        # parameters -> circuits
+        assert bv.build_circuit("1011").num_qubits == 5
+        assert grover.build_circuit(3, ["101"], 2).num_qubits == 3
+        # counts -> results
+        assert bv.analyse_counts("1011", {"1011": 9, "0000": 1})["success_probability"] == 0.9
+        assert grover.analyse_counts(3, ["101"], [2], [{"101": 19, "000": 1}])["success_probability"] == 0.95
+
+        # a whole template run, outside a flow, on the stand-in engine
+        ctx = FlowContext(BackendSpec(), shots=10)
+        with fake_engine({"1011": 10}):
+            outputs = bv.SPEC.run(validate_params(bv.SPEC, {"secret": "1011"}), ctx)
+        assert outputs["recovered"] == {"value": "1011", "unit": None}
+        assert ctx.usage["circuits"] == 1
+
+        # run_algorithm is the part that needs Prefect, and says so only when it is asked for
+        import qbitbridge.algorithms as algorithms
+        try:
+            algorithms.run_algorithm
+        except ImportError:
+            print("ok")
         """)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().endswith("ok")
