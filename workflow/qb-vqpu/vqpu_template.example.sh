@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # this is a sample script for launching the virtual qpu of QB on ella
-# note that here the vqpu does not have any qubit specifcation.
+# note that here the vqpu does not have any qubit specification.
 # Specification of qubits occurs when actually running a circuit
 VQPU_PORT=${VQPU_PORT:-8443}
 VQPU_SYSTEM=${VQPU_SYSTEM:-vqpu}
@@ -14,10 +14,10 @@ VQPU_SSL=${VQPU_SSL:-ON}
 # Specify the location of the virtual QPU license here.
 export VQPU_LICENSE_FILE=${VQPU_LICENSE_FILE:-/some/path/to/license.json}
 
-# Specify the backends, this needs to be updated 
+# Specify the backends, this needs to be updated
 export VQPU_BACKEND=MY_VQPU_BACKEND
-# can also set type for the aer backend (statevector, density_matrix, matrix_product_state)
-# export VQPU_SIM_TYPE=MY_VQPU_AER_SIM_TYPE
+# can also set type for the are backend (statevector, density_matrix, matrix_product_state)
+# export VQPU_SIM_TYPE=MY_VQPU_ARE_SIM_TYPE
 
 # This variable needs to be set to a folder where the user has write permission.
 #export QcStackPath=$PAWSEY_QRISTAL_PATH/qcstack

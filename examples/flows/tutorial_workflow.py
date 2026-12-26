@@ -106,7 +106,7 @@ async def async_workflow(
     async with asyncio.TaskGroup() as tg:
         for i in range(10):
             tg.create_task(simple_async_task.submit())
-        # once the async taskgroup is finished all tasks have been submited
+        # once the async taskgroup is finished all tasks have been submitted
     # we can also just create a list of tasks
     tg = []
     for i in range(10):
@@ -120,9 +120,9 @@ async def async_workflow(
 
 
 def wrapper_to_async_flow(
-    yaml_template: str | None = None,
-    script_template: str | None = None,
-    cluster: str | None = None,
+    yaml_template: str,
+    script_template: str,
+    cluster: str,
 ):
     """Run the workflow with the appropriate dask task runner constructed by the HybridQuantumWorkflowBase class.
     Args:
@@ -131,19 +131,12 @@ def wrapper_to_async_flow(
         cluster (str): cluster configuration yaml file (looks in clusters/)
     """
 
-    if yaml_template == None:
-        yaml_template = (
-            f"{os.path.dirname(os.path.abspath(__file__))}/../../workflow/qb-vqpu/remote_vqpu_ella_template.yaml",
-        )
-    if script_template == None:
-        script_template = f"{os.path.dirname(os.path.abspath(__file__))}/../../workflow/qb-vqpu/vqpu_template_ella_qpu-1.7.0.sh"
-    if cluster == None:
-        cluster = "ella-qb-1.7.0-pypath"
     myflowmanager = HybridQuantumWorkflowBase(
         cluster=cluster,
         vqpu_template_yaml=yaml_template,
         vqpu_template_script=script_template,
     )
+    print(myflowmanager)
 
     # for none asynchronous workflow you can launch it but this will run on the local default task runner
     workflow(myqpuworkflow=myflowmanager)
@@ -153,27 +146,38 @@ def wrapper_to_async_flow(
 
     # for an asynchronous flow, call with asyncio.run in a non async function
     asyncio.run(
-        async_workflow.with_options(task_runner=myflowmanager.gettaskrunner("generic"))(
-            myqpuworkflow=myflowmanager
-        )
+        async_workflow.with_options(task_runner=myflowmanager.gettaskrunner("generic"))(myqpuworkflow=myflowmanager)
     )
 
 
 if __name__ == "__main__":
-    yaml_template = None
-    script_template = None
-    cluster = None
-    res = [i for i in sys.argv if re.findall("--yaml=", i)]
-    if len(res) > 0:
-        yaml_template = res[0].split("=")[1]
-    res = [i for i in sys.argv if re.findall("--script=", i)]
-    if len(res) > 0:
-        script_template = res[0].split("=")[1]
-    res = [i for i in sys.argv if re.findall("--cluster=", i)]
-    if len(res) > 0:
-        cluster = res[0].split("=")[1]
+
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Start the tutorial workflow.")
+
+    # Give a good default for development
+    parser.add_argument(
+        "--yaml-template",
+        type=str,
+        help="Path to the YAML configuration file",
+        default=f"{os.path.dirname(os.path.abspath(__file__))}/../../workflow/qb-vqpu/remote_vqpu_ella_template.yaml",
+    )
+    parser.add_argument(
+        "--script-template",
+        type=str,
+        help="vqpu start-up script",
+        default=f"{os.path.dirname(os.path.abspath(__file__))}/../../workflow/qb-vqpu/vqpu_template_ella_qpu-1.7.0.sh",
+    )
+    parser.add_argument(
+        "--cluster",
+        type=str,
+        help="Cluster configuration",
+        default="ella-qb-1.7.0-pypath",
+    )
+    args = parser.parse_args()
     wrapper_to_async_flow(
-        yaml_template=yaml_template,
-        script_template=script_template,
-        cluster=cluster,
+        yaml_template=args.yaml_template,
+        script_template=args.script_template,
+        cluster=args.cluster,
     )
