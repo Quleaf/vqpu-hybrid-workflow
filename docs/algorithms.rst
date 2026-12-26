@@ -237,7 +237,8 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
        ordinary object.
    * - ``is_cancelled``
      - A function that returns ``True`` once the run should stop. It is checked before each step,
-       before circuits are submitted, while a batch is awaited and after every batch, the last one included.
+       before every batch is submitted, while a batch is awaited and after every batch, the last one
+       included. Once it has been seen to be true, no further batch is submitted.
    * - ``limits``
      - The ``Limits`` in effect. ``None`` means the template's own.
    * - ``usage``
@@ -250,10 +251,29 @@ Qiskit version and the batch job id of the process that ran the latest batch.
 
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
-the task runner is not Dask. ``ctx.cancel_in_flight()`` cancels those batches so that nothing still
-queued starts, and makes the run raise ``RunCancelled`` promptly. Dask cannot interrupt a task that
-is already computing: stopping that task means stopping its worker, which is up to the owner of the
-cluster. Both methods may be called from another thread.
+the task runner is not Dask. ``ctx.cancel_in_flight()`` asks those batches to cancel and makes the
+run raise ``RunCancelled`` promptly. Both methods may be called from another thread.
+
+What a cancellation does to a run's batches depends on how far each one has got:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - The batch is
+     - After ``cancel_in_flight()`` has returned, or ``is_cancelled()`` was seen to be true
+   * - not submitted yet
+     - It is never submitted. This is guaranteed.
+   * - submitted and still queued
+     - It has been asked to cancel, and usually does not start. This is best effort: a task Dask had
+       already dispatched to a worker, behind one that is running there, can still start if the
+       worker gets to it before the cancellation does.
+   * - computing
+     - It is not interrupted and runs to its end. Dask cannot interrupt a running task.
+
+The results of batches that start or finish after the cancellation are discarded: they are not
+returned and not counted in ``usage``. Stopping the compute itself means stopping the workers, which
+is up to the owner of the cluster.
 
 .. _algorithms_engines:
 
