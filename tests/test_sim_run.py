@@ -116,6 +116,32 @@ def test_run_result_fields_match_the_contract():
     ]
 
 
+def test_metadata_says_which_qiskit_ran_the_circuits_and_in_which_batch_job(monkeypatch):
+    """The process that ran the circuits reports on itself: a driver cannot know a worker's versions."""
+    monkeypatch.setenv("SLURM_JOB_ID", "4217")
+    with fake_engine():
+        metadata = run_circuits(BackendSpec(), [bell()], shots=10).metadata
+    assert metadata["qiskit_version"] == qiskit.__version__
+    assert metadata["batch_job_id"] == "4217"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_outside_a_batch_job_there_is_no_batch_job_id(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    else:
+        monkeypatch.setenv("SLURM_JOB_ID", value)
+    with fake_engine():
+        assert run_circuits(BackendSpec(), [bell()], shots=10).metadata["batch_job_id"] is None
+
+
+def test_the_facts_about_the_process_are_reported_even_when_nothing_ran(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "4218")
+    with fake_engine():
+        metadata = run_circuits(BackendSpec(), [], shots=10).metadata
+    assert (metadata["qiskit_version"], metadata["batch_job_id"]) == (qiskit.__version__, "4218")
+
+
 def test_precision_reports_what_was_asked_for():
     with fake_engine():
         result = run_circuits(BackendSpec(precision="single", device="GPU"), [bell()], shots=10)

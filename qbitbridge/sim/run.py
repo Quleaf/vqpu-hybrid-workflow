@@ -21,6 +21,7 @@ Qiskit is imported inside the functions that need it; Prefect is not imported.
 
 from __future__ import annotations
 
+import os
 import time
 import socket
 from typing import TYPE_CHECKING, Any
@@ -58,7 +59,10 @@ class RunResult:
         engine_version: the version the engine reports.
         device: ``"CPU"`` or ``"GPU"``.
         precision: ``"single"`` or ``"double"``; None when the engine's default is not known.
-        metadata: further facts about the run, for example ``{"hostname": ..., "sampling_mode": ...}``.
+        metadata: further facts about the run and about the process that ran it, which on a cluster is
+            a worker and not the caller: ``hostname``, ``qiskit_version`` (the Qiskit that process
+            imported, or None), ``batch_job_id`` (the Slurm job it runs in, or None outside one),
+            ``method``, ``noisy``, and ``sampling_mode`` for ``qsimadv``.
     """
 
     counts: list[dict[str, int]]
@@ -147,6 +151,23 @@ def _engine_native(spec: BackendSpec, backend: Any, circuits: list) -> list:
 
 
 # --- running ---------------------------------------------------------------------------------
+
+
+def _qiskit_version() -> str | None:
+    try:
+        import qiskit
+    except ImportError:
+        return None
+    return str(getattr(qiskit, "__version__", "") or "") or None
+
+
+def _batch_job_id() -> str | None:
+    """The id of the Slurm job this process runs in; None outside one.
+
+    It names where a batch ran without naming a host, which is what a caller that has to find or stop
+    the worker behind a result needs.
+    """
+    return os.environ.get("SLURM_JOB_ID", "").strip() or None
 
 
 def _engine_error(engine: str, exc: Exception) -> Exception:
@@ -368,6 +389,10 @@ def run_circuits(
 
     metadata: dict[str, Any] = {
         "hostname": socket.gethostname(),
+        # Facts only the process that ran the circuits can give. On a cluster that is a worker: its
+        # Qiskit is the one that transpiled and ran them, whatever the caller has installed.
+        "qiskit_version": _qiskit_version(),
+        "batch_job_id": _batch_job_id(),
         "method": spec.method,
         "noisy": any(noise_model is not None for noise_model, _, _ in groups),
     }

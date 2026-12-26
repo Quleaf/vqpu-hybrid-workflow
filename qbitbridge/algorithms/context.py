@@ -171,8 +171,9 @@ class FlowContext:
         is_cancelled: returns True once the run should stop.
         limits: the limits in effect; None means the template's own.
         usage: ``{"circuits": int, "shots": int, "engine_seconds": float}``, kept up to date by :meth:`execute`.
-        engine_info: what the engine said about itself the last time :meth:`execute` ran something:
-            ``{"id", "version", "device", "precision", ...}``. Empty until then.
+        engine_info: what the engine, and the process it ran in, said the last time :meth:`execute`
+            ran something: ``{"id", "version", "device", "precision", "qiskit_version",
+            "batch_job_id", ...}``. Empty until then.
         flow_run_id: the id of the Prefect flow run that executes this run, as a string. None until
             ``run_algorithm`` has started the flow; it is set before the template's first step, so
             a reporter can read it as soon as it is called.

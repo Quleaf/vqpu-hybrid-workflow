@@ -93,7 +93,9 @@ named by ``--out`` or to standard output:
    }
 
 ``outputs`` has one value per output the template declares (see `Output types`_), ``usage`` counts
-what the run executed, and ``engine`` names what ran it.
+what the run executed, and ``engine`` names what ran it: the engine, its version, device and
+precision, and, from the process that ran the circuits, ``qiskit_version`` and ``batch_job_id`` (the
+Slurm job that process was in, ``null`` outside one). No host name is written.
 
 The options of ``run`` are:
 
@@ -243,7 +245,8 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
 
 Two more attributes are filled in by the run and are not constructor arguments: ``ctx.flow_run_id``
 is the id of the Prefect flow run, as a string, from the moment the flow starts (``None`` before),
-and ``ctx.engine_info`` says which engine ran the circuits and in which version.
+and ``ctx.engine_info`` says which engine ran the circuits and in which version, together with the
+Qiskit version and the batch job id of the process that ran the latest batch.
 
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when

@@ -313,6 +313,9 @@ def test_execute_records_the_engine_that_ran():
     assert ctx.engine_info["device"] == "GPU"
     assert ctx.engine_info["precision"] == "single"
     assert "hostname" not in ctx.engine_info
+    # what the process that ran the circuits said about itself comes along, its host name does not
+    assert ctx.engine_info["qiskit_version"] == qiskit.__version__
+    assert "batch_job_id" in ctx.engine_info
 
 
 def test_larger_batches_keep_order_seeds_and_accounting(recorder):
