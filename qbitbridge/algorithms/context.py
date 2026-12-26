@@ -172,6 +172,10 @@ class _Finished:
         return self._result
 
 
+# What a run reports about each circuit it ran. Circuits of one run can differ in these, and all that
+# occurred is reported, joined by "+".
+_SAID_PER_CIRCUIT = ("device", "precision", "method", "sampling_mode")
+
 # Metadata of a batch that is not passed on in ``engine_info``: a host name is not for a result file,
 # and the time at work is only there for the time budget.
 _NOT_PASSED_ON = ("hostname", "task_seconds")
@@ -205,9 +209,13 @@ class FlowContext:
             ``engine_seconds`` is the time of all engine calls added up, the start-up of the engine in
             each of them included. Batches that ran side by side each count in full, so it can be more
             than the time the run took, and it is not a measure of how fast an engine simulates.
-        engine_info: what the engine, and the process it ran in, said the last time :meth:`execute`
-            ran something: ``{"id", "version", "device", "precision", "qiskit_version",
-            "batch_job_id", ...}``. Empty until then.
+        engine_info: what the engine, and the process it ran in, said about the circuits
+            :meth:`execute` has run: ``{"id", "version", "device", "precision", "method",
+            "reported_by_engine", "qiskit_version", "batch_job_id", ...}``. ``device``,
+            ``precision``, ``method`` and ``sampling_mode`` cover every circuit of the run so far,
+            joined by ``+`` where circuits ran differently; ``reported_by_engine`` is False as soon
+            as one of them is what was asked for and not what the engine said. The rest is from the
+            latest batch. Empty until something has run.
         flow_run_id: the id of the Prefect flow run that executes this run, as a string. None until
             ``run_algorithm`` has started the flow; it is set before the template's first step, so
             a reporter can read it as soon as it is called.
@@ -618,6 +626,13 @@ class FlowContext:
         info.update(
             (key, value) for key, value in result.metadata.items() if key not in _NOT_PASSED_ON and key not in info
         )
+        # one entry for the whole run, whose circuits come in batches and may not all have run alike
+        for key in _SAID_PER_CIRCUIT:
+            said = [str(value) for value in (self.engine_info.get(key), info.get(key)) if value is not None]
+            if said:
+                info[key] = "+".join(sorted({part for value in said for part in value.split("+")}))
+        if self.engine_info.get("reported_by_engine") is False and "reported_by_engine" in info:
+            info["reported_by_engine"] = False
         self.engine_info.clear()
         self.engine_info.update(info)
 

@@ -319,6 +319,30 @@ def test_execute_records_the_engine_that_ran():
     assert "batch_job_id" in ctx.engine_info
 
 
+def test_the_engine_info_covers_every_circuit_of_the_run_and_not_only_the_last():
+    ran_with = {"c0": "stabilizer", "c1": "statevector", "c2": "stabilizer"}
+
+    def reports(circuit):
+        return {"method": ran_with[circuit.name], "device": "CPU"}
+
+    ctx = FlowContext(BackendSpec(device="GPU"), shots=10)
+    with fake_engine(name_as_counts, reports=reports, precision="double"):
+        ctx.execute(circuits(1))
+        assert ctx.engine_info["method"] == "stabilizer" and ctx.engine_info["reported_by_engine"] is True
+        ctx.execute(circuits(3))
+    assert ctx.engine_info["method"] == "stabilizer+statevector"
+    assert ctx.engine_info["device"] == "CPU" and ctx.engine_info["precision"] == "double"
+    assert ctx.engine_info["reported_by_engine"] is True
+
+    with fake_engine():  # an engine that does not say how it ran one of them
+        ctx.execute(circuits(1))
+    assert ctx.engine_info["device"] == "CPU+GPU"
+    assert ctx.engine_info["reported_by_engine"] is False
+    with fake_engine(name_as_counts, reports=reports):
+        ctx.execute(circuits(1))
+    assert ctx.engine_info["reported_by_engine"] is False
+
+
 def test_larger_batches_keep_order_seeds_and_accounting(recorder):
     ctx = FlowContext(BackendSpec(engine="qsimadv", seed=100), shots=10, reporter=recorder)
     ctx.batch_size = 3

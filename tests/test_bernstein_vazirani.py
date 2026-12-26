@@ -294,4 +294,6 @@ def test_run_algorithm_on_a_real_engine(prefect_harness, sim_spec, recorder):
     assert outputs["success_probability"]["value"] == 1.0
     assert [step[3] for step in recorder.steps] == ["completed"] * 3
     assert ctx.usage["circuits"] == 1 and ctx.usage["shots"] == 400 and ctx.usage["engine_seconds"] > 0
-    assert ctx.engine_info["id"] == sim_spec.engine and ctx.engine_info["device"] == sim_spec.device
+    assert ctx.engine_info["id"] == sim_spec.engine
+    # the circuit is Clifford, which an engine may run on the CPU whatever was asked for, and then says so
+    assert ctx.engine_info["device"] in ("CPU", sim_spec.device)

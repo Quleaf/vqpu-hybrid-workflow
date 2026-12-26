@@ -13,6 +13,7 @@ from qbitbridge.sim import (
     BackendSpec,
     EngineRunError,
     EngineUnavailable,
+    engines,
     run_circuits,
 )
 from qbitbridge.sim.run import _sampling_facts
@@ -143,10 +144,78 @@ def test_the_facts_about_the_process_are_reported_even_when_nothing_ran(monkeypa
     assert (metadata["qiskit_version"], metadata["batch_job_id"]) == (qiskit.__version__, "4218")
 
 
-def test_precision_reports_what_was_asked_for():
+# --- what ran, as the engine tells it --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", [None, 7])
+def test_the_result_says_what_the_engine_ran_and_not_what_was_asked_for(seed):
+    asked = BackendSpec(method="automatic", device="GPU", precision="single", seed=seed)
+    with fake_engine(reports={"method": "stabilizer", "device": "CPU"}, precision="double"):
+        result = run_circuits(asked, [bell(), ghz(3)], shots=10)
+    assert (result.device, result.metadata["method"], result.precision) == ("CPU", "stabilizer", "double")
+    assert result.metadata["reported_by_engine"] is True
+
+
+def test_an_engine_that_does_not_say_what_it_ran_leaves_the_request_marked_as_such():
+    asked = BackendSpec(method="statevector", device="GPU", precision="single")
     with fake_engine():
-        result = run_circuits(BackendSpec(precision="single", device="GPU"), [bell()], shots=10)
-    assert (result.precision, result.device) == ("single", "GPU")
+        result = run_circuits(asked, [bell()], shots=10)
+    assert (result.device, result.metadata["method"], result.precision) == ("GPU", "statevector", "single")
+    assert result.metadata["reported_by_engine"] is False
+
+
+@pytest.mark.parametrize("reports", [{"method": "stabilizer"}, {"device": "CPU"}])
+def test_half_an_answer_from_the_engine_is_not_marked_as_reported(reports):
+    with fake_engine(reports=reports):
+        result = run_circuits(BackendSpec(device="GPU"), [bell()], shots=10)
+    assert result.metadata["reported_by_engine"] is False
+    assert (result.metadata["method"], result.device) == (
+        reports.get("method", "automatic"),
+        reports.get("device", "GPU"),
+    )
+
+
+@pytest.mark.parametrize("seed", [None, 7])
+def test_circuits_that_ran_differently_are_all_reported_in_a_stable_order(seed):
+    def reports(circuit):
+        if circuit.num_qubits == 2:
+            return {"method": "statevector", "device": "gpu"}
+        return {"method": "stabilizer", "device": "CPU"}
+
+    spec = BackendSpec(device="GPU", seed=seed)
+    for circuits in ([bell(), ghz(3), ghz(4)], [ghz(3), bell()]):
+        with fake_engine(reports=reports):
+            result = run_circuits(spec, circuits, shots=10)
+        assert (result.metadata["method"], result.device) == ("stabilizer+statevector", "CPU+GPU")
+        assert result.metadata["reported_by_engine"] is True
+
+
+def test_what_ran_is_collected_from_every_back_end_the_hook_needs():
+    methods = {"prepared-ghz2": "statevector", "prepared-ghz3": "density_matrix"}
+    with fake_engine(reports=lambda circuit: {"method": methods[circuit.name], "device": "CPU"}) as engine:
+        result = run_circuits(BackendSpec(prepare=alternating_noise_hook), [ghz(2), ghz(3)], shots=10)
+    assert len(engine.specs) == 2
+    assert result.metadata["method"] == "density_matrix+statevector"
+
+
+def test_nothing_ran_so_nothing_is_reported_by_the_engine():
+    with fake_engine(reports={"method": "stabilizer", "device": "CPU"}):
+        result = run_circuits(BackendSpec(device="GPU"), [], shots=10)
+    assert (result.device, result.metadata["reported_by_engine"]) == ("GPU", False)
+
+
+def test_the_default_precision_is_that_of_the_engine_when_the_options_leave_it_open():
+    with fake_engine(engine_id="qsimadv"):
+        result = run_circuits(BackendSpec(engine="qsimadv", device="GPU"), [bell()], shots=10)
+    assert result.precision == "single"
+
+
+def test_what_aer_says_is_read_from_its_experiment_metadata(monkeypatch):
+    """The place is the one Aer writes to: ``Result.results[i].metadata``."""
+    monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x0": 10}, METADATA_OF_AER))
+    result = run_circuits(BackendSpec(device="GPU"), [bell()], shots=10)
+    assert (result.device, result.metadata["method"]) == ("CPU", "stabilizer")
+    assert result.metadata["reported_by_engine"] is True
 
 
 def test_no_circuits_runs_nothing():
@@ -452,7 +521,11 @@ def loose_bits_circuit(name: str = "loose") -> QuantumCircuit:
     return circuit
 
 
-def qiskit_result(circuits: list, raw_counts: list[dict]) -> object:
+# the form in which Aer describes a circuit it has run, here a Clifford circuit
+METADATA_OF_AER = {"method": "stabilizer", "device": "CPU", "noise": "ideal", "num_qubits": 2, "parallel_shots": 1}
+
+
+def qiskit_result(circuits: list, raw_counts: list[dict], metadata: dict | None = None) -> object:
     """A genuine ``qiskit.result.Result`` holding ``raw_counts`` (hexadecimal keys), built by hand.
 
     Its headers are the ones an engine writes for these circuits: the sizes of the classical registers
@@ -477,6 +550,7 @@ def qiskit_result(circuits: list, raw_counts: list[dict]) -> object:
                         "creg_sizes": [[register.name, register.size] for register in circuit.cregs],
                         "memory_slots": circuit.num_clbits,
                     },
+                    **({} if metadata is None else {"metadata": dict(metadata)}),
                 }
                 for circuit, counts in zip(circuits, raw_counts)
             ],
@@ -489,12 +563,13 @@ class ByHandBackend:
 
     backend_version = "by-hand"
 
-    def __init__(self, raw_counts: dict) -> None:
+    def __init__(self, raw_counts: dict, metadata: dict | None = None) -> None:
         self._raw_counts = raw_counts
+        self._metadata = metadata
 
     def run(self, run_input, shots=1024, **options):
         circuits = list(run_input) if isinstance(run_input, (list, tuple)) else [run_input]
-        result = qiskit_result(circuits, [self._raw_counts] * len(circuits))
+        result = qiskit_result(circuits, [self._raw_counts] * len(circuits), self._metadata)
         return types.SimpleNamespace(result=lambda: result)
 
 
@@ -536,8 +611,6 @@ def test_normalise_counts_refuses_a_key_that_is_not_a_bitstring():
 
 
 def test_a_circuit_with_loose_bits_gets_full_width_keys_in_declared_order(monkeypatch):
-    from qbitbridge.sim import engines
-
     circuit = loose_bits_circuit()
     monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x5": 60, "0x4": 40}))
     result = run_circuits(BackendSpec(), [circuit, loose_bits_circuit("again")], shots=100)
@@ -548,8 +621,6 @@ def test_a_circuit_with_loose_bits_gets_full_width_keys_in_declared_order(monkey
 def test_registers_no_longer_put_spaces_in_the_keys(monkeypatch):
     from qiskit.circuit import QuantumRegister, ClassicalRegister
 
-    from qbitbridge.sim import engines
-
     circuit = QuantumCircuit(QuantumRegister(3, "q"), ClassicalRegister(2, "low"), ClassicalRegister(1, "high"))
     circuit.measure([0, 1, 2], [0, 1, 2])
     monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x6": 10}))
@@ -558,8 +629,6 @@ def test_registers_no_longer_put_spaces_in_the_keys(monkeypatch):
 
 
 def test_seeded_aer_runs_one_circuit_per_call_and_still_gets_full_width_keys(monkeypatch):
-    from qbitbridge.sim import engines
-
     monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x4": 5}))
     result = run_circuits(BackendSpec(seed=3), [loose_bits_circuit("a"), loose_bits_circuit("b")], shots=5)
     assert result.counts == [{"100": 5}, {"100": 5}]
@@ -583,9 +652,37 @@ def test_real_engine_bell_counts(sim_spec):
     assert sum(counts.values()) == shots
     assert abs(counts.get("00", 0) / shots - 0.5) < 0.1
     assert result.engine == sim_spec.engine
-    assert result.device == sim_spec.device
+    # a Clifford circuit may run on the CPU whatever was asked for, and the result says so
+    assert result.device in ("CPU", sim_spec.device)
     assert result.engine_version[0].isdigit()
     assert result.seconds > 0.0
+
+
+@pytest.mark.sim
+def test_real_aer_result_says_what_aer_ran(sim_spec):
+    """A Clifford circuit on ``automatic`` is not a state-vector run on the GPU, whatever was asked for."""
+    if sim_spec.engine != "aer":
+        pytest.skip("this is about what Aer says in its result")
+    qiskit_aer = pytest.importorskip("qiskit_aer")
+    rotated = QuantumCircuit(1, 1, name="rotated")
+    rotated.ry(0.3, 0)
+    rotated.measure(0, 0)
+
+    simulator = qiskit_aer.AerSimulator(method="automatic", device=sim_spec.device)
+    says = {}
+    for circuit in (bell(), rotated):
+        (experiment,) = simulator.run(circuit, shots=100).result().results
+        says[circuit.name] = (experiment.metadata["method"], experiment.metadata["device"])
+        result = run_circuits(BackendSpec(device=sim_spec.device), [circuit], shots=100)
+        assert (result.metadata["method"], result.device) == says[circuit.name]
+        assert result.metadata["reported_by_engine"] is True
+        assert result.precision == simulator.options.precision
+    # Aer picked a method of its own for the Clifford circuit, so "automatic" would have said nothing
+    assert says["bell"][0] == "stabilizer" and says["rotated"][0] not in ("stabilizer", "automatic")
+
+    both = run_circuits(BackendSpec(device=sim_spec.device), [bell(), rotated], shots=100)
+    assert both.metadata["method"] == "+".join(sorted(method for method, _ in says.values()))
+    assert both.device == "+".join(sorted({device for _, device in says.values()}))
 
 
 @pytest.mark.sim

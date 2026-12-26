@@ -11,6 +11,13 @@ simulator returns needs a real simulator.
         result = run_circuits(BackendSpec(), [circuit], shots=100)
     assert engine.calls[0].shots == 100
 
+A real engine also says how it ran each circuit, which need not be what it was
+asked for. ``reports`` makes the stand-in do the same:
+
+    with fake_engine(reports={"method": "stabilizer", "device": "CPU"}):
+        result = run_circuits(BackendSpec(device="GPU"), [circuit], shots=100)
+    assert result.device == "CPU"
+
 The stand-in replaces an engine for the current process only. Workers in other
 processes, such as those of a Dask cluster, still build the real engine.
 """
@@ -19,6 +26,7 @@ from __future__ import annotations
 
 import time
 import threading
+from types import SimpleNamespace
 from typing import Any
 from contextlib import contextmanager
 from dataclasses import field, dataclass
@@ -29,6 +37,8 @@ from .spec import BackendSpec
 
 __all__ = ["FakeBackend", "FakeCall", "FakeEngine", "fake_engine"]
 
+# what the stand-in says about a circuit it ran: the same for every circuit, or worked out from the circuit
+Reports = Callable[[Any], Mapping[str, Any]] | Mapping[str, Any]
 CountsSource = Callable[[Any, int, "int | None"], Mapping[str, int]] | Mapping[str, int] | Sequence[Mapping[str, int]]
 
 
@@ -44,8 +54,9 @@ class FakeCall:
 
 
 class _FakeResult:
-    def __init__(self, counts: list[dict[str, int]]) -> None:
+    def __init__(self, counts: list[dict[str, int]], said: list[dict]) -> None:
         self._counts = counts
+        self.results = [SimpleNamespace(success=True, status="DONE", metadata=metadata) for metadata in said]
         self.success = True
         self.status = "COMPLETED"
 
@@ -70,6 +81,7 @@ class FakeBackend:
         self._engine = engine
         self.spec = spec
         self.backend_version = engine.version
+        self.options = SimpleNamespace(precision=engine.precision or spec.precision)
 
     def run(self, run_input: Any, shots: int = 1024, seed_simulator: Any = None, **options: Any) -> _FakeJob:
         circuits = list(run_input) if isinstance(run_input, (list, tuple)) else [run_input]
@@ -79,7 +91,8 @@ class FakeBackend:
             seeds = [None] * len(circuits)
         else:
             seeds = [seed_simulator + i for i in range(len(circuits))]
-        return _FakeJob(_FakeResult(self._engine._answer(self.spec, circuits, int(shots), seeds, options)))
+        counts = self._engine._answer(self.spec, circuits, int(shots), seeds, options)
+        return _FakeJob(_FakeResult(counts, [self._engine._report_on(circuit) for circuit in circuits]))
 
 
 class FakeEngine:
@@ -91,6 +104,10 @@ class FakeEngine:
             The default puts every shot on the all-zeros bitstring.
         version: reported as the engine version.
         delay: seconds each circuit takes, to make concurrency visible.
+        reports: what the engine says about each circuit it ran, such as ``{"method": "stabilizer",
+            "device": "CPU"}``; a dictionary for every circuit, or a callable ``circuit -> dictionary``.
+            By default it says nothing.
+        precision: the precision its back ends run with whatever is asked for; the one asked for when None.
 
     Attributes:
         calls: every ``backend.run`` call, in order.
@@ -98,8 +115,18 @@ class FakeEngine:
         max_in_flight: the largest number of ``backend.run`` calls that overlapped.
     """
 
-    def __init__(self, counts: CountsSource | None = None, *, version: str = "0.0-fake", delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        counts: CountsSource | None = None,
+        *,
+        version: str = "0.0-fake",
+        delay: float = 0.0,
+        reports: Reports | None = None,
+        precision: str | None = None,
+    ) -> None:
         self._counts = counts
+        self._reports = reports
+        self.precision = precision
         self._queue = list(counts) if isinstance(counts, (list, tuple)) else None
         self.version = version
         self.delay = delay
@@ -118,6 +145,9 @@ class FakeEngine:
         with self._lock:
             self.specs.append(spec)
         return FakeBackend(self, spec)
+
+    def _report_on(self, circuit: Any) -> dict:
+        return dict((self._reports(circuit) if callable(self._reports) else self._reports) or {})
 
     def _counts_for(self, circuit: Any, shots: int, seed: int | None) -> dict[str, int]:
         if callable(self._counts):
@@ -164,9 +194,15 @@ class FakeEngine:
 
 @contextmanager
 def fake_engine(
-    counts: CountsSource | None = None, *, engine_id: str = "aer", version: str = "0.0-fake", delay: float = 0.0
+    counts: CountsSource | None = None,
+    *,
+    engine_id: str = "aer",
+    version: str = "0.0-fake",
+    delay: float = 0.0,
+    reports: Reports | None = None,
+    precision: str | None = None,
 ) -> Iterator[FakeEngine]:
     """Replace ``engine_id`` with a :class:`FakeEngine` for the duration of the block."""
-    engine = FakeEngine(counts, version=version, delay=delay)
+    engine = FakeEngine(counts, version=version, delay=delay, reports=reports, precision=precision)
     with engine.installed(engine_id):
         yield engine
