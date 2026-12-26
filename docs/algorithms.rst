@@ -177,6 +177,10 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
    * - ``usage``
      - ``{"circuits", "shots", "engine_seconds"}``, kept up to date while the run executes circuits.
 
+Two more attributes are filled in by the run and are not constructor arguments: ``ctx.flow_run_id``
+is the id of the Prefect flow run, as a string, from the moment the flow starts (``None`` before),
+and ``ctx.engine_info`` says which engine ran the circuits and in which version.
+
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
 the task runner is not Dask. ``ctx.cancel_in_flight()`` cancels those batches so that nothing still
@@ -197,7 +201,10 @@ Engines
   ``QSIMADV_BIN`` environment variable.
 
 ``probe_engines()`` reports the engines that can really run in the current environment, with their
-versions, devices and methods:
+versions, devices and methods. For ``aer`` the devices are the ones the simulator itself lists. For
+``qsimadv`` each device is proven by running a minimal circuit on it, once per process, and only the
+devices that ran are listed; setting the environment variable ``QBB_QSIMADV_DEVICES`` (``CPU``,
+``GPU`` or ``CPU,GPU``) states them instead and skips that run.
 
 .. code-block:: python
 
