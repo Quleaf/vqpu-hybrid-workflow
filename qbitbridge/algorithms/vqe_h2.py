@@ -69,7 +69,7 @@ __all__ = [
     "MAX_SCAN_POINTS",
     "MIN_BOND_LENGTH",
     "SPEC",
-    "SPSA_OPTIONS",
+    "SPSA_LEARNING_RATE",
     "BondLengthScan",
     "MeasurementGroup",
     "VqeH2Params",
@@ -103,11 +103,12 @@ MAX_DEPTH = 3
 # at every bond length (measurement_groups works it out; the tests hold this number to it).
 GROUPS_PER_EVALUATION = 2
 
-# SPSA's step size for an energy in hartree as a function of angles in radians. At its minimum the
-# energy of the "ucc" circuit bends by 1.6 hartree per radian squared at the shortest bond length
-# allowed and by 0.3 at the longer ones; a step size of 1.5 keeps the first steps stable at the stiff
-# end and still arrives within the default 40 iterations at the soft end.
-SPSA_OPTIONS: dict[str, float] = {"a": 1.5}
+# SPSA's step size for an energy in hartree as a function of angles in radians, to be divided by the
+# number of parameters (see optimizers). At its minimum the energy of the "ucc" circuit bends by
+# 1.6 hartree per radian squared at the shortest bond length allowed and by 0.3 at the longer ones;
+# 1.5 keeps the first steps stable at the stiff end and still arrives within the default 40
+# iterations at the soft end.
+SPSA_LEARNING_RATE = 1.5
 
 
 class BondLengthScan(pydantic.BaseModel):
@@ -558,7 +559,7 @@ def optimise(
         method=params.optimizer,
         max_iterations=params.max_iterations,
         seed=params.seed,
-        options=SPSA_OPTIONS if params.optimizer == "spsa" else None,
+        options={"a": SPSA_LEARNING_RATE / len(initial)} if params.optimizer == "spsa" else None,
     )
     return result, curve
 

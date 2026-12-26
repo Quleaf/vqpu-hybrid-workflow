@@ -1006,3 +1006,33 @@ def test_spsa_improves_on_its_starting_value(prefect_harness, sim_spec, recorder
     assert np.mean(curve[-10:]) > np.mean(curve[:5])
     assert ctx.usage["circuits"] == 2 * 60 + 1
     assert [step[1] for step in recorder.steps] == ["build"] + ["iteration"] * 60 + ["sample", "analyse"]
+
+
+@pytest.mark.sim
+def test_spsa_with_many_angles_does_not_end_below_where_it_started(prefect_harness, sim_spec):
+    from qbitbridge.sim import run_circuits
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    layers = 4
+    edges = qaoa.graph_edges(params_of(graph=RING_4).graph)
+    gammas, betas = qaoa.initial_angles(layers)
+    start_circuit = qaoa.build_circuit(4, edges, gammas, betas)
+    (start_counts,) = run_circuits(dataclasses.replace(sim_spec, seed=71), [start_circuit], 4 * 4096).counts
+    start = qaoa.expected_cut(start_counts, edges)
+
+    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=73), shots=4096)
+    outputs = run_algorithm(
+        "qaoa-maxcut",
+        {"graph": RING_4, "layers": layers, "optimizer": "spsa", "max_iterations": 60, "seed": 5},
+        ctx,
+    )
+
+    assert_outputs_have_their_declared_shapes(SPEC, outputs)
+    assert len(outputs["angles"]["rows"]) == layers
+    # SPSA moves all eight angles at once. Steps that did not shrink with the number of angles would
+    # throw them off course; with steps that do, the cut stays where it was or rises. Both averages
+    # come from 16384 shots, and a cut value of this graph has a standard deviation of at most 2, so
+    # each is good to 0.016 at worst.
+    final = outputs["approximation_ratio"]["value"] * 4
+    assert final > start - 0.08
+    assert ctx.usage["circuits"] == 2 * 60 + 1

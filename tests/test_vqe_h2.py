@@ -1045,3 +1045,23 @@ def test_spsa_finds_the_stretched_molecule(prefect_harness, sim_spec):
     assert outputs["final_energy"]["value"] < problem.hartree_fock_energy - 0.05
     assert len(outputs["energy_curve"]["series"][0]["y"]) == 40
     assert ctx.usage["circuits"] == 40 * 4 + 2
+
+
+@pytest.mark.sim
+def test_spsa_with_the_hardware_efficient_circuit_does_not_end_above_where_it_started(prefect_harness, sim_spec):
+    from qbitbridge.algorithms.runner import run_algorithm
+
+    problem = chem.h2_hamiltonian(EQUILIBRIUM)
+    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=79), shots=SIM_SHOTS)
+    outputs = run_algorithm(
+        "vqe-h2", {"ansatz": "hardware-efficient", "depth": 2, "optimizer": "spsa", "seed": 17}, ctx
+    )
+
+    assert_outputs_have_their_declared_shapes(SPEC, outputs, SINGLE_OUTPUTS)
+    # The search starts in the Hartree-Fock state. SPSA moves all six parameters at once; steps that
+    # did not shrink with their number would carry the energy uphill from there.
+    final = outputs["final_energy"]["value"]
+    assert final < problem.hartree_fock_energy + 0.005
+    assert final > problem.exact_energy - 0.01
+    assert len(outputs["energy_curve"]["series"][0]["y"]) == 40
+    assert ctx.usage["circuits"] == 40 * 4 + 2

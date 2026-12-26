@@ -25,6 +25,9 @@ An exception raised by the objective, for example ``RunCancelled`` from a cancel
 through :func:`minimize` unchanged.
 
 This module needs NumPy, and SciPy for ``"cobyla"`` only. It imports neither Prefect nor Qiskit.
+SciPy 1.16 or newer is assumed for ``"cobyla"``: older versions run COBYLA under a lock that is
+shared by the whole process and held for the length of an optimisation, so two optimisations in one
+process would take turns instead of running side by side.
 """
 
 from __future__ import annotations
@@ -68,8 +71,13 @@ COBYLA_FINAL_STEP = 0.01
 # SPSA's gain sequences, a_k = a / (k + 1 + A)^alpha and c_k = c / (k + 1)^gamma for k = 0, 1, ...,
 # with the exponents and the rule A = one tenth of the iterations recommended by J. C. Spall,
 # "Implementation of the simultaneous perturbation algorithm for stochastic optimization",
-# IEEE Trans. Aerosp. Electron. Syst. 34, 817 (1998). a and c depend on the scale of the objective;
-# these defaults suit an objective that changes by about one unit per radian.
+# IEEE Trans. Aerosp. Electron. Syst. 34, 817 (1998). a and c depend on the scale of the objective.
+#
+# SPSA moves every parameter at once, along a direction of plus and minus ones, so a step lowers the
+# objective on average only while a_k times the SUM of the objective's curvatures over all parameters
+# stays below 2. The default a is therefore SPSA_LEARNING_RATE divided by the number of parameters.
+# The constants suit an objective whose curvature along any one parameter is at most about 4 per
+# radian squared, which is what a fraction between 0 and 1 that oscillates four times per turn has.
 SPSA_ALPHA = 0.602
 SPSA_GAMMA = 0.101
 SPSA_LEARNING_RATE = 0.6
@@ -127,14 +135,18 @@ def _values(objective: Objective, points: list[np.ndarray]) -> list[float]:
     return values
 
 
-def spsa_gains(iteration: int, max_iterations: int, options: Mapping[str, Any] | None = None) -> tuple[float, float]:
+def spsa_gains(
+    iteration: int, max_iterations: int, num_parameters: int = 1, options: Mapping[str, Any] | None = None
+) -> tuple[float, float]:
     """``(a_k, c_k)`` for iteration ``k = iteration`` counted from 0: the step size and the perturbation size.
 
-    ``options`` may set ``"a"``, ``"c"`` and ``"A"``; the defaults are :data:`SPSA_LEARNING_RATE`,
-    :data:`SPSA_PERTURBATION` and :data:`SPSA_STABILITY_FRACTION` times ``max_iterations``.
+    ``options`` may set ``"a"``, ``"c"`` and ``"A"``. The defaults are :data:`SPSA_LEARNING_RATE`
+    divided by ``num_parameters``, :data:`SPSA_PERTURBATION`, and :data:`SPSA_STABILITY_FRACTION`
+    times ``max_iterations``. An ``"a"`` that is given is used as it is: whoever sets it divides by
+    the number of parameters themselves.
     """
     options = options or {}
-    a = float(options.get("a", SPSA_LEARNING_RATE))
+    a = float(options.get("a", SPSA_LEARNING_RATE / max(1, num_parameters)))
     c = float(options.get("c", SPSA_PERTURBATION))
     stability = float(options.get("A", SPSA_STABILITY_FRACTION * max_iterations))
     return a / (iteration + 1 + stability) ** SPSA_ALPHA, c / (iteration + 1) ** SPSA_GAMMA
@@ -210,7 +222,7 @@ def _spsa(
     x = x0.copy()
     history: list[float] = []
     for iteration in range(max_iterations):
-        step_size, perturbation = spsa_gains(iteration, max_iterations, options)
+        step_size, perturbation = spsa_gains(iteration, max_iterations, x.size, options)
         # every parameter is moved at once, each up or down with equal probability
         direction = rng.choice((-1.0, 1.0), size=x.size)
         plus, minus = _values(objective, [x + perturbation * direction, x - perturbation * direction])

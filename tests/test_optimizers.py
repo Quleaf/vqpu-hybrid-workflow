@@ -61,8 +61,15 @@ def test_both_methods_reduce_a_noisy_quadratic(method, noise_seed):
 def test_without_noise_the_minimum_is_found_closely(method):
     objective = NoisyQuadratic()
     result = minimize(objective, np.zeros(4), method=method, max_iterations=120, seed=5)
-    assert distance_squared(result.x) < 2e-3
+    # from 0.99 at the start; SPSA's default steps are sized for a steeper function and take longer here
+    assert distance_squared(result.x) < (2e-3 if method == "cobyla" else 0.05)
     assert result.history[-1] < result.history[0]
+
+
+def test_spsa_with_a_step_size_that_suits_the_function_finds_the_minimum_closely():
+    # every one of the four parameters has a curvature of 2, so a_k x 8 has to stay below 2
+    result = minimize(NoisyQuadratic(), np.zeros(4), method="spsa", max_iterations=120, seed=5, options={"a": 0.5})
+    assert distance_squared(result.x) < 1e-4
 
 
 def test_cobyla_stops_by_itself_once_its_steps_are_small():
@@ -120,7 +127,7 @@ def test_spsa_steps_along_the_measured_slope():
 
     result = minimize(objective, [0.0, 0.0], method="spsa", max_iterations=1, seed=2)
     plus, minus = seen[0]
-    step_size, perturbation = optimizers.spsa_gains(0, 1)
+    step_size, perturbation = optimizers.spsa_gains(0, 1, num_parameters=2)
     direction = (plus - minus) / (2 * perturbation)
     assert sorted(set(np.abs(direction).round(12))) == [1.0]
     slope = (float(np.sum(plus)) - float(np.sum(minus))) / (2 * perturbation)
@@ -134,7 +141,13 @@ def test_spsa_gain_sequences():
         stability = optimizers.SPSA_STABILITY_FRACTION * max_iterations
         assert step_size == pytest.approx(optimizers.SPSA_LEARNING_RATE / (iteration + 1 + stability) ** 0.602)
         assert perturbation == pytest.approx(optimizers.SPSA_PERTURBATION / (iteration + 1) ** 0.101)
-    assert optimizers.spsa_gains(4, 50, {"a": 2.0, "c": 0.5, "A": 3}) == pytest.approx((2.0 / 8**0.602, 0.5 / 5**0.101))
+    given = {"a": 2.0, "c": 0.5, "A": 3}
+    assert optimizers.spsa_gains(4, 50, options=given) == pytest.approx((2.0 / 8**0.602, 0.5 / 5**0.101))
+    # the default step size is shared out among the parameters; one that is given is used as it is
+    one, _ = optimizers.spsa_gains(0, 60, num_parameters=1)
+    sixteen, perturbation = optimizers.spsa_gains(0, 60, num_parameters=16)
+    assert sixteen == pytest.approx(one / 16) and perturbation == optimizers.SPSA_PERTURBATION
+    assert optimizers.spsa_gains(4, 50, num_parameters=16, options=given) == optimizers.spsa_gains(4, 50, options=given)
     assert (optimizers.SPSA_ALPHA, optimizers.SPSA_GAMMA) == (0.602, 0.101)
     # both sequences fall, and the steps fall faster than the perturbations
     gains = [optimizers.spsa_gains(k, 100) for k in range(100)]
@@ -183,10 +196,38 @@ def test_spsa_returns_where_its_last_step_took_it():
     )
     assert result.fun == result.history[-1]
     plus, minus = objective.batches[-1]
-    step_size, perturbation = optimizers.spsa_gains(11, 12)
+    step_size, perturbation = optimizers.spsa_gains(11, 12, num_parameters=4)
     slope = (distance_squared(plus) - distance_squared(minus)) / (2 * perturbation)
     direction = (plus - minus) / (2 * perturbation)
     assert np.array(result.x) == pytest.approx(reports[-1] - step_size * slope * direction)
+
+
+@pytest.mark.parametrize("pairs", [1, 2, 4, 8])
+@pytest.mark.parametrize("max_iterations", [3, 7, 20, 60, 200])
+def test_spsa_stays_stable_as_parameters_are_added(pairs, max_iterations):
+    # A sum of copies of 1/4 sin(4 b) sin(4 g): each of the 2 x pairs parameters has a curvature of 4
+    # at the minimum, so their sum grows with the number of parameters while each stays the same. A
+    # step size that did not shrink with that number would throw the later cases off the minimum.
+    def value(point) -> float:
+        return sum(0.25 * math.sin(4 * point[pairs + k]) * math.sin(4 * point[k]) for k in range(pairs))
+
+    start = [0.25] * pairs + [-0.25] * pairs
+    gap = value(start) - (-0.25 * pairs)
+    closed = []
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+
+        def objective(points, rng=rng):
+            return [value(point) + 0.005 * rng.normal() for point in points]
+
+        result = minimize(objective, start, method="spsa", max_iterations=max_iterations, seed=seed)
+        closed.append((value(start) - value(result.x)) / gap)
+    # never worse than the start by more than the noise, and with enough iterations most of the way down
+    assert min(closed) > -0.05
+    if max_iterations >= 60:
+        assert np.median(closed) > 0.5
+    if max_iterations == 200:
+        assert min(closed) > 0.5
 
 
 # --- seeds ----------------------------------------------------------------------------------------
