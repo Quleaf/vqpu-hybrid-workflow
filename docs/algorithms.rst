@@ -200,9 +200,13 @@ The text is checked before it becomes a circuit:
 * every ``input`` parameter is either swept or fixed, and every swept or fixed name is declared;
 * it measures at least one qubit into a classical bit;
 * it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
-  at most 20 000 operations once its gate definitions are expanded and its ``for`` loops unrolled.
-  Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
-  loops are not supported, and ``pow`` applies to gates of at most 8 qubits;
+  at most 20 000 operations once its gate definitions are expanded, its modifiers applied and its ``for``
+  loops unrolled. Register sizes, loop ranges and numbers of controls are written as plain whole numbers,
+  and ``while`` loops are not supported;
+* modifiers count what they build. Controls on a gate the text defines are put on each of its operations,
+  which then counts 8 times, and 8 times for every control if the gate contains rotations. ``pow`` works out
+  a matrix and counts as its entries: it applies to gates of at most 7 qubits, controls included, and goes
+  in front of the controls: ``pow(2) @ ctrl @ g``, not ``ctrl @ pow(2) @ g``;
 * no angle has more than 100 terms (names and numbers) once the gate definitions are expanded. A
   definition that passes ``a + a / 3`` on to another one doubles the angle, so a chain of seven such
   definitions is already over the limit. A part of an angle made of numbers alone counts as one term.

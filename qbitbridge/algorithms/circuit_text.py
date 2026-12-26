@@ -50,16 +50,32 @@ __all__ = [
 ]
 
 # What a circuit text may come to, checked on its syntax tree before a circuit is built from it:
-# qubits and classical bits declared; operations once gate definitions are expanded and loops are
-# unrolled; the qubits of a gate raised to a power, whose matrix is worked out when it is read; and
+# qubits and classical bits declared; operations once gate definitions are expanded, modifiers applied and
+# loops unrolled; the qubits of a gate raised to a power, whose matrix is worked out when it is read; and
 # the terms (names and numbers) of one angle once gate definitions are expanded.
 # A text of the longest length allowed that writes every gate out stays well below MAX_OPERATIONS:
 # that bound is there for definitions and loops, which multiply. An angle written out by hand has a
 # handful of terms, and the work of simplifying one grows with a high power of their number.
 MAX_BITS = 10_000
 MAX_OPERATIONS = 20_000
-MAX_POW_QUBITS = 8
+MAX_POW_QUBITS = 7
 MAX_ANGLE_TERMS = 100
+
+# What a control makes of one operation in the definition of a gate: about this many operations, and in the
+# case of a rotation about this many for each of several controls.
+_OPERATIONS_PER_CONTROL = 8
+
+# The gates of the language and of stdgates.inc that act on more than one qubit; those that turn a qubit about
+# an axis by an angle, or are built from such turns; those of which a power is a gate of the same kind; and
+# those that are one gate with any number of controls.
+_LIBRARY_QUBITS = {
+    **dict.fromkeys(("cx", "CX", "cy", "cz", "cp", "cphase", "crx", "cry", "crz", "ch", "cu", "swap"), 2),
+    **dict.fromkeys(("ccx", "cswap"), 3),
+    "gphase": 0,
+}
+_TURNS = frozenset({"rx", "ry", "rz", "crx", "cry", "crz", "cu", "u2", "u3", "U", "id"})
+_KEEPS_ITS_KIND = frozenset({"rx", "ry", "rz", "p", "phase", "cp", "cphase", "z", "s", "sdg", "t", "tdg"})
+_TAKES_CONTROLS = frozenset({"x", "cx", "CX", "ccx", "p", "phase", "cp", "cphase", "u1", "gphase"})
 
 # Sizes kept apart for one gate definition; beyond that they are merged into one that is at least as large.
 _MAX_KEPT_SIZES = 256
@@ -206,12 +222,29 @@ def check_size(program: Any) -> None:
     * the qubits and classical bits declared, hardware qubits such as ``$7`` included, against
       :data:`MAX_BITS`;
     * the operations the circuit comes to, against :data:`MAX_OPERATIONS`: a call of a defined gate
-      counts as its body does, a statement on a whole register counts once per qubit, and the body of
-      a ``for`` loop counts once per pass;
-    * the qubits of any gate under a ``pow`` modifier, against :data:`MAX_POW_QUBITS`, and the
-      controls a ``ctrl`` or ``negctrl`` modifier asks for, against the qubits the gate is given:
-      the controls are allocated before anything notices that there are too few qubits for them;
+      counts as its body does, a statement on a whole register counts once per qubit, the body of
+      a ``for`` loop counts once per pass, and modifiers count what they build (see below);
+    * the qubits of any gate under a ``pow`` modifier, against :data:`MAX_POW_QUBITS`. They are the qubits
+      the gate is defined on, plus the controls put on it before. How many qubits the statement names
+      does not matter: the matrix is worked out before anything notices that they are too few;
+    * the controls a ``ctrl`` or ``negctrl`` modifier asks for, against the qubits the gate is given:
+      they are allocated before anything notices, too;
     * the terms of the largest angle, against :data:`MAX_ANGLE_TERMS` (see :func:`_check_angles`).
+
+    Modifiers apply from the gate outwards, and each works on what the one before it has built:
+
+    * ``pow`` makes a matrix, which counts as its number of entries: it takes about as many gates to run;
+    * ``ctrl`` and ``negctrl`` put their controls on every operation of a defined gate, one by one. Each
+      then counts :data:`_OPERATIONS_PER_CONTROL` times, and if the gate turns qubits by angles, that many
+      times for each control. Another ``ctrl`` in front takes apart what this has built, which grows with
+      the square of the controls that are there, and does the same to all of it: ``ctrl(3) @`` comes to far
+      less than ``ctrl @ ctrl @ ctrl @``;
+    * ``inv`` builds the gate once more. The first one is as large as the gate, so only the others add up.
+
+    The gates of ``stdgates.inc`` that Qiskit has with any number of controls, such as ``x`` and ``p``, stay
+    one operation. Of the others, those on one qubit are one operation with one control, or with several if
+    they are no rotation. Controls on a power are refused, because Qiskit cannot write such a gate down; the
+    other order works and means the same.
 
     Sizes, loop ranges and numbers of controls must be written as plain whole numbers so that they
     can be added up, and a ``while`` loop is refused because its number of passes is not known in
@@ -232,28 +265,59 @@ def check_size(program: Any) -> None:
             )
         return value
 
-    def modified(gate: Any) -> None:
-        controls = 0
-        for modifier in gate.modifiers:
-            if modifier.modifier is ast.GateModifierName.pow:
-                if len(gate.qubits) > MAX_POW_QUBITS:
+    gates: dict[str, int] = {}  # defined gate -> operations one call of it comes to
+    qubits_of = dict(_LIBRARY_QUBITS)  # gate -> the qubits it acts on, where it is not one
+    turning = set(_TURNS)  # gates with a rotation somewhere in them
+
+    def modified(gate: Any, name: str) -> int:
+        """The operations one call of a gate comes to, with its modifiers."""
+        operations, qubits = gates.get(name, 1), qubits_of.get(name, 1)
+        of_library, turns = name not in gates, name in turning
+        controls = rebuilt = 0
+        is_inverse = is_matrix = False
+        for modifier in reversed(gate.modifiers):
+            if modifier.modifier is ast.GateModifierName.inv:
+                rebuilt += operations if is_inverse else 0
+                is_inverse = True
+            elif modifier.modifier is ast.GateModifierName.pow:
+                if qubits == 0:
+                    raise ParamError("the circuit raises gphase to a power; multiply its angle instead")
+                if qubits > MAX_POW_QUBITS:
                     raise ParamError(
-                        f"the circuit raises a gate on {len(gate.qubits)} qubits to a power; pow is supported "
+                        f"the circuit raises a gate on {qubits} qubits to a power; pow is supported "
                         f"on at most {MAX_POW_QUBITS} qubits. Write the repeated gate out instead"
                     )
-            elif modifier.modifier is not ast.GateModifierName.inv:
+                if not (of_library and name in _KEEPS_ITS_KIND):
+                    operations, is_matrix, of_library = 4**qubits, True, False
+            else:
                 number = 1 if modifier.argument is None else _plain_integer(modifier.argument)
                 if number is None or number < 0:
                     raise ParamError(
                         "write the number of controls of a gate in the circuit as a plain whole number, "
                         "for example: ctrl(2) @ x q[0], q[1], q[2];"
                     )
-                controls += number
+                if number == 0:
+                    continue
+                if is_matrix:
+                    raise ParamError(
+                        "the circuit puts a control on a power of a gate, which is not supported; "
+                        "write pow first, which means the same: pow(2) @ ctrl @ x q[0], q[1];"
+                    )
+                if not (of_library and name in _TAKES_CONTROLS):
+                    each = max(number if turns else 1, controls**2)
+                    if of_library and controls == 0:
+                        operations = _OPERATIONS_PER_CONTROL ** (qubits - 1 if each == 1 else qubits) * each
+                    else:
+                        operations *= _OPERATIONS_PER_CONTROL * each
+                    turns = True
+                qubits, controls = qubits + number, controls + number
+            operations = min(operations, MAX_OPERATIONS + 1)
         if controls > len(gate.qubits):
             raise ParamError(
                 f"the circuit puts {controls} controls on a gate that is given {len(gate.qubits)} qubits; "
                 "a controlled gate needs one qubit for each control and its own qubits besides"
             )
+        return operations + rebuilt
 
     registers: dict[str, int] = {}  # qubit name -> how many qubits it stands for
     aliases: set[str] = set()
@@ -273,8 +337,6 @@ def check_size(program: Any) -> None:
                 "the circuit has a while loop, which a sweep does not support because the number of times "
                 "it runs is not known in advance; use a for loop over a fixed range"
             )
-        elif isinstance(node, (ast.QuantumGate, ast.QuantumPhase)):
-            modified(node)
         if bits + hardware > MAX_BITS:
             raise ParamError(
                 f"the circuit declares more than {MAX_BITS} qubits and classical bits, "
@@ -302,18 +364,21 @@ def check_size(program: Any) -> None:
             "write the values of a for loop in the circuit as a set or a range of plain whole numbers, for example [0:9]"
         )
 
-    gates: dict[str, int] = {}  # defined gate -> operations one call of it comes to
-
     def count(statements: Sequence[Any], in_definition: bool = False) -> int:
         operations = 0
         for statement in statements:
             if isinstance(statement, ast.QuantumGateDefinition):
                 # a definition is built once where it stands, whether or not it is ever called
-                one = gates[statement.name.name] = max(1, count(statement.body, in_definition=True))
-            elif isinstance(statement, ast.QuantumGate):
+                name, one = statement.name.name, max(1, count(statement.body, in_definition=True))
+                gates[name], qubits_of[name] = one, len(statement.qubits)
+                calls = [node for node in _walk(statement.body) if isinstance(node, ast.QuantumGate)]
+                if any(call.modifiers or call.name.name in turning for call in calls):
+                    turning.add(name)
+            elif isinstance(statement, (ast.QuantumGate, ast.QuantumPhase)):
                 # inside a definition a name is one of its own qubits, also when a register is called the same
                 times = 1 if in_definition else broadcast(statement.qubits)
-                one = gates.get(statement.name.name, 1) * times
+                name = statement.name.name if isinstance(statement, ast.QuantumGate) else "gphase"
+                one = modified(statement, name) * times
             elif isinstance(statement, ast.ForInLoop):
                 one = max(1, passes(statement.set_declaration)) * count(statement.block)
             elif isinstance(statement, ast.BranchingStatement):
@@ -338,7 +403,7 @@ def check_size(program: Any) -> None:
     if count(program.statements) > MAX_OPERATIONS:
         raise ParamError(
             f"the circuit comes to more than {MAX_OPERATIONS} operations once its gate definitions are "
-            "expanded and its loops are unrolled, which is more than a sweep circuit may have"
+            "expanded, its modifiers applied and its loops unrolled, which is more than a sweep circuit may have"
         )
     _check_angles(program)
 

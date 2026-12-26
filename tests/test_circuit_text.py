@@ -19,6 +19,7 @@ import pytest
 
 from qbitbridge.algorithms import circuit_text, parameter_sweep as sweep
 from qbitbridge.algorithms.base import ParamError, validate_params
+from qbitbridge.algorithms.outputs import circuit_value
 from qbitbridge.algorithms.registry import get_algorithm
 
 pytest.importorskip("qiskit")
@@ -435,7 +436,7 @@ TEN_QUBITS = ", ".join(f"q[{index}]" for index in range(10))
         (RY + "qubit[5] w;\nctrl(2 * 2) @ x w[0], w[1], w[2], w[3], w[4];\n", "write the number of controls"),
         (
             HEADER + f"input float theta;\nqubit[10] q;\nbit[1] c;\npow(2) @ ctrl(9) @ x {TEN_QUBITS};\n",
-            "raises a gate on 10 qubits to a power; pow is supported on at most 8 qubits",
+            "raises a gate on 10 qubits to a power; pow is supported on at most 7 qubits",
         ),
     ],
 )
@@ -471,16 +472,158 @@ def test_ordinary_circuits_pass_the_size_check(text):
     circuit_text.check_size(openqasm3.parse(text))
 
 
-@needs_importer
-def test_the_size_check_lets_a_power_of_a_narrow_gate_through():
+def names(how_many: int) -> str:
+    return ", ".join(f"a{index}" for index in range(how_many))
+
+
+def gate(name: str, qubits: int, *body: str) -> str:
+    """The definition of a gate on ``qubits`` qubits, which are called a0, a1 and so on."""
+    return f"gate {name} {names(qubits)} {{ {' '.join(body)} }}\n"
+
+
+def checked(*parts: str) -> None:
+    """Run the size check, and nothing else, on a circuit with 14 qubits."""
     import openqasm3
 
-    # only the check is run here: converting this text would work out the gate's matrix
-    circuit_text.check_size(openqasm3.parse(HEADER + "qubit[9] q;\npow(2) @ ctrl(7) @ x " + TEN_QUBITS[:46] + ";\n"))
-    with pytest.raises(ParamError, match="on 9 qubits to a power"):
-        circuit_text.check_size(
-            openqasm3.parse(HEADER + "qubit[9] q;\npow(2) @ ctrl(8) @ x " + TEN_QUBITS[:52] + ";\n")
-        )
+    circuit_text.check_size(openqasm3.parse(HEADER + "".join(parts[:-1]) + "qubit[14] q;\n" + parts[-1] + "\n"))
+
+
+def on(how_many: int) -> str:
+    return ", ".join(f"q[{index}]" for index in range(how_many))
+
+
+WIDE = gate("wide", 14, *(f"h a{index};" for index in range(14)))
+H_100 = gate("many", 1, *["h a0; t a0;"] * 50)
+RX_100 = gate("many", 1, *["rx(0.1) a0;"] * 100)
+
+
+@needs_importer
+@pytest.mark.parametrize(
+    "text",
+    [
+        (WIDE, "pow(2) @ wide q[0];"),  # one operand; the matrix is built before anyone notices
+        (WIDE, "pow(2) @ inv @ wide q[0];"),
+        (WIDE, gate("deeper", 14, f"pow(2) @ wide {names(14)};"), "x q[0];"),
+        (gate("four", 4, "h a0;"), f"pow(2) @ ctrl(10) @ four {on(14)};"),
+        (gate("four", 4, "h a0;"), f"pow(2) @ ctrl(5) @ negctrl(5) @ four {on(14)};"),
+        ("pow(2) @ ctrl(11) @ cswap " + on(14) + ";",),
+        ("if (true) { pow(2) @ ctrl(13) @ x " + on(14) + "; }",),
+    ],
+)
+def test_a_power_is_measured_by_the_gate_it_is_of_and_not_by_its_operands(text):
+    with pytest.raises(ParamError, match="raises a gate on 14 qubits to a power; pow is supported on at most 7"):
+        checked(*text)
+
+
+@needs_importer
+def test_a_power_counts_as_the_matrix_it_is():
+    seven = gate("seven", 7, "h a0;")
+    checked(seven, f"pow(2) @ seven {on(7)};")
+    checked("pow(2) @ ctrl(6) @ x " + on(7) + ";")
+    checked("for uint i in [0:4999] { pow(2) @ x q[0]; }")
+    for too_much in (
+        (seven, f"pow(2) @ seven {on(7)};\n" * 2),
+        (seven, gate("again", 7, f"pow(2) @ seven {names(7)};"), f"again {on(7)};"),
+        ("for uint i in [0:4999] { pow(2) @ cx q[0], q[1]; }",),
+    ):
+        with pytest.raises(ParamError, match="comes to more than 20000 operations"):
+            checked(*too_much)
+    # a power of a rotation is a rotation
+    checked("for uint i in [0:9999] { pow(2) @ rx(0.1) q[0]; pow(0.5) @ t q[0]; }")
+
+
+@needs_importer
+def test_controls_count_what_they_make_of_a_defined_gate():
+    checked(H_100, f"ctrl @ many {on(2)};\n" * 10)
+    checked(H_100, f"ctrl(13) @ many {on(14)};\n" * 10)
+    checked(H_100, f"ctrl @ ctrl @ many {on(3)};")
+    checked(RX_100, f"ctrl(13) @ many {on(14)};")
+    for too_much in (
+        (H_100, f"ctrl @ ctrl @ ctrl @ many {on(4)};"),  # every control is put on what the one before has built
+        (H_100, gate("one", 2, "ctrl @ many a0, a1;"), gate("two", 3, "ctrl @ one a0, a1, a2;") * 3, ""),
+        (RX_100, f"ctrl(13) @ many {on(14)};\n" * 2),  # a controlled rotation takes gates for every control
+        (RX_100, gate("more", 1, "many a0;"), f"ctrl(13) @ more {on(14)};\n" * 2),
+        (f"ctrl(13) @ rx(0.1) {on(14)};\n" * 200,),
+        (gate("full", 14, f"ctrl(13) @ rx(0.1) {names(14)};"), f"full {on(14)};\n" * 200),
+    ):
+        with pytest.raises(ParamError, match="comes to more than 20000 operations"):
+            checked(*too_much)
+
+
+@needs_importer
+def test_controls_on_a_gate_of_the_library_are_one_gate():
+    for one in ("ctrl @ x q[0], q[1];", "ctrl(4) @ z " + on(5) + ";", "ctrl @ ry(0.1) q[0], q[1];", "inv @ t q[0];"):
+        checked(f"for uint i in [0:9999] {{ {one} }}")
+    # a gate that Qiskit has with any number of controls is one operation however they are put on
+    checked(f"for uint i in [0:9999] {{ ctrl(2) @ ctrl @ negctrl(3) @ x {on(7)}; }}")
+
+
+@needs_importer
+def test_controls_put_on_one_after_the_other_are_counted_as_what_they_build():
+    checked(f"ctrl(7) @ cswap {on(10)};\n" * 30)
+    with pytest.raises(ParamError, match="comes to more than 20000 operations"):
+        checked(f"ctrl(1) @ ctrl(3) @ ctrl(2) @ ctrl(1) @ cswap {on(10)};")
+
+
+@needs_importer
+def test_an_inverse_is_as_large_as_its_gate_and_every_further_one_builds_it_again():
+    checked(H_100, "inv @ many q[0];\n" * 190)
+    checked(H_100, "inv @ inv @ many q[0];\n" * 90)
+    with pytest.raises(ParamError, match="comes to more than 20000 operations"):
+        checked(H_100, "inv @ " * 250 + "many q[0];")
+
+
+@needs_importer
+def test_controls_on_a_power_are_refused_with_the_order_that_works():
+    four = gate("four", 4, "h a0;")
+    for text in (
+        (four, f"ctrl @ pow(2) @ four {on(5)};"),
+        (four, f"ctrl @ inv @ pow(2) @ four {on(5)};"),
+        ("negctrl(2) @ pow(2) @ x " + on(3) + ";",),
+    ):
+        with pytest.raises(ParamError, match=r"write pow first, which means the same: pow\(2\) @ ctrl @ x"):
+            checked(*text)
+    checked(four, f"pow(2) @ ctrl @ four {on(5)};")
+
+
+@needs_importer
+def test_a_power_of_a_global_phase_is_refused():
+    with pytest.raises(ParamError, match="multiply its angle instead"):
+        checked("pow(2) @ gphase(0.3);")
+    checked("pow(2) @ ctrl @ gphase(0.3) q[0];")
+
+
+LIBRARY = {
+    **dict.fromkeys(["x", "y", "z", "h", "s", "sdg", "t", "tdg", "sx", "id"], (0, 1)),
+    **dict.fromkeys(["p", "phase", "rx", "ry", "rz", "u1"], (1, 1)),
+    **{"u2": (2, 1), "u3": (3, 1), "U": (3, 1)},
+    **dict.fromkeys(["cx", "CX", "cy", "cz", "ch", "swap"], (0, 2)),
+    **dict.fromkeys(["cp", "cphase", "crx", "cry", "crz"], (1, 2)),
+    **{"cu": (4, 2), "ccx": (0, 3), "cswap": (0, 3)},
+}
+
+
+@needs_importer
+@pytest.mark.parametrize("name", LIBRARY)
+def test_the_size_check_knows_the_gates_of_the_library(name):
+    """What it lets through can be read and shown, and it takes a gate to have the qubits it has."""
+    angles, qubits = LIBRARY[name]
+    call = name + (f"({', '.join(['0.3'] * angles)})" if angles else "")
+    let_through = 0
+    for modifiers, controls in [("", 0), ("ctrl @ ", 1), ("pow(2) @ ", 0), ("ctrl @ pow(2) @ ", 1), ("ctrl(2) @ ", 2)]:
+        text = f"{HEADER}qubit[{qubits + controls}] q;\n{modifiers}{call} {on(qubits + controls)};\n"
+        try:
+            circuit = circuit_text.convert_text(text)
+        except ParamError as error:
+            assert modifiers == "ctrl @ pow(2) @ " and "write pow first" in str(error)
+        else:
+            assert circuit_value(circuit)["num_qubits"] == qubits + controls
+            let_through += 1
+    assert let_through >= 4
+    most = 7 - qubits
+    checked(f"pow(2) @ ctrl({most}) @ {call} {on(7)};")
+    with pytest.raises(ParamError, match="on 8 qubits to a power"):
+        checked(f"pow(2) @ ctrl({most + 1}) @ {call} {on(8)};")
 
 
 @needs_importer
