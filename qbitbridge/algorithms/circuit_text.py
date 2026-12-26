@@ -575,7 +575,8 @@ def _make_gates_unmistakable(program: Any) -> _NewNames:
       angles of a call to the parameters of the gate in alphabetical order, not in the order they are
       declared in: ``gate my(z, a) q`` called as ``my(1, 2)`` gets ``a = 1`` and ``z = 2``. The parameters
       are therefore given names whose alphabetical order is the declared one, which is right for an importer
-      with this defect and for one without.
+      with this defect and for one without. No two gates share such a name: Qiskit refuses to put an angle
+      with a parameter ``a`` in the place of one half of ``z - a``.
     * **Names of the gates.** Qiskit's transpiler and the engines go by the name of a gate, and so does Qiskit
       when it puts a control on one. A gate the user calls ``rzz`` would be run as the rzz they know, whatever
       its body says. Every gate the text defines is given a name that ends in an underscore, which none of
@@ -598,9 +599,9 @@ def _make_gates_unmistakable(program: Any) -> _NewNames:
     taken = _IN_THE_LANGUAGE | (_IN_THE_INCLUDE if includes else frozenset())
 
     original: dict[str, str] = {}
-    for definition in definitions:
+    for number, definition in enumerate(definitions):
         new = {
-            parameter.name: f"_{index:05d}_{parameter.name}{mark}_"
+            parameter.name: f"_{index:05d}_{number}_{parameter.name}{mark}_"
             for index, parameter in enumerate(definition.arguments)
         }
         for node in (*definition.arguments, *_walk(definition.body)):

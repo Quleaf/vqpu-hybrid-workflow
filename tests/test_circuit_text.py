@@ -929,7 +929,13 @@ TWO_ANGLES = "gate my(z, a) t { ry(z) t; rz(a) t; }"
             "out(theta, 0.4) q[0];",
             [("rx", 0.4), ("rz", 0.7), ("ry", 0.2), ("rz", 0.7)],
         ),
-        # an angle of the gate has the name of the swept parameter, or of the other angle's argument
+        # two gates name their angles alike, and one hands them on to the other the other way round
+        (
+            "gate in_(z, a) t { rx(z - a) t; }\ngate out(z, a) t { in_(a, z) t; in_(z - a, a) t; }",
+            "out(theta, 0.1) q[0];",
+            [("rx", -0.6), ("rx", 0.5)],
+        ),
+        # an angle of the gate has the name of the swept parameter
         (
             "gate my(theta, a) t { rx(theta) t; rz(a + theta) t; }",
             "my(0.3, theta) q[0];",
