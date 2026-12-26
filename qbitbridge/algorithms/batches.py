@@ -141,6 +141,16 @@ class Batch:
                 return False
         return self.worker is None or self.ended
 
+    def may_have_started(self) -> bool:
+        """True if the batch was cancelled and no worker was heard to start it, which proves little.
+
+        A worker can be at it already, with its word still on the way, or get to it before the cancellation does.
+        """
+        try:
+            return self.reports and self.worker is None and bool(self.wrapped.cancelled())
+        except Exception:  # not a future that can tell
+            return False
+
     def cancel(self) -> None:
         """Ask the task runner to drop the batch. Best effort; never raises."""
         self._cancelled = True
@@ -172,7 +182,7 @@ class Batch:
 
 
 class Leftovers:
-    """The batches that were not finished when their run gave up on them."""
+    """The batches that were not finished, or not for certain, when their run gave up on them."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()  # held for a moment only, never while the scheduler is asked something
@@ -181,8 +191,10 @@ class Leftovers:
         self._look_now = threading.Event()
 
     def take(self, batches: Iterable[Batch]) -> list[Batch]:
-        """Note the ones of ``batches`` that are not finished, and return them. This does not block."""
-        left = [batch for batch in batches if _tells_its_end(batch) and not batch.finished()]
+        """Note the ones of ``batches`` that are not finished for certain, and return them. This does not block."""
+        left = [
+            batch for batch in batches if _tells_its_end(batch) and (not batch.finished() or batch.may_have_started())
+        ]
         for batch in left:
             batch.left_at = time.monotonic()
             batch.on_end = self._look_now.set

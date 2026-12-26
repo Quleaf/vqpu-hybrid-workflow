@@ -1521,10 +1521,11 @@ def test_no_connection_is_opened_when_nothing_was_left_behind(follower):
     assert dask and follower.connections == 0 and ctx.in_flight_keys() == []
 
 
-def test_a_cancelled_batch_that_starts_all_the_same_is_listed_again(follower, clock):
-    """A worker had it already, and took it up before its cancellation arrived."""
+@pytest.mark.parametrize("how", WAYS_TO_END)
+def test_a_cancelled_batch_that_starts_all_the_same_is_listed_again(how, follower, clock):
+    """A worker had it already, and took it up before its cancellation arrived, or before it was heard to."""
     run = Abandoned(follower, clock)
-    run.end("is_cancelled")
+    run.end(how)
     follower.look_again()
     run.says("ended", 1)
     assert run.ctx.in_flight_keys() == []
