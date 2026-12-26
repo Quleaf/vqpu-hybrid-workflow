@@ -36,7 +36,7 @@ class TestHybridQueraWorkflowBasics(unittest.TestCase):
     def test_quera_credentials(self):
         print(quera_check_credentials())
 
-    def test_aws_braket_device_calls(self):
+    def test_quera_device_calls(self):
         devices = ["Aquila", "Gemini"]
         for d in devices:
             arguments: str = f"--queradevice={d}"
@@ -61,7 +61,7 @@ class TestHybridQueraWorkflowBasics(unittest.TestCase):
         )
         asyncio.run(
             launch_quera_qpu_workflow.with_options(
-                task_runner=myflow.gettaskrunner("generic-quera"),
+                task_runner=myflow.gettaskrunner("circuit-quera"),
             )(myqpuworkflow=myflow, qpu_id=1, arguments=arguments, walltime=10)
         )
 

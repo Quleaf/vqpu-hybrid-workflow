@@ -16,10 +16,11 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
-    Union,
     Generator,
     Callable,
 )
+import hashlib
+
 from .clusters import get_dask_runners
 from .utils import (
     check_python_installation,
@@ -34,12 +35,16 @@ from .utils import (
     SlurmInfo,
     EventFile,
     get_num_gpus,
+    submit_compat,
+    result_from_future_compat,
+    get_state_compat,
 )
 from .vqpubase import QPUMetaData, HybridQuantumWorkflowBase, SillyTestClass
 
 # from .vqpubase import HybridQuantumWorkflowSerializer
 import asyncio
-from prefect import flow, task
+from functools import wraps
+from prefect import flow, task, Task, Flow
 from prefect.logging import get_run_logger
 from prefect.artifacts import Artifact
 from prefect_dask import DaskTaskRunner
@@ -110,9 +115,7 @@ async def run_vqpu(
         walltime (float): Walltime to wait before shutting down vqpu
     """
     logger = get_run_logger()
-    logger.info(
-        f"vQPU-{vqpu_id} running and will keep running till circuits complete or hit walltime ... "
-    )
+    logger.info(f"vQPU-{vqpu_id} running and will keep running till circuits complete or hit walltime ... ")
     # generate a list of asyncio tasks to determine when to proceed and shutdown the vqpu
     tasks = [
         asyncio.create_task(myqpuworkflow.task_circuitcomplete(vqpu_id=vqpu_id)),
@@ -183,26 +186,35 @@ async def launch_vqpu_workflow(
 
     # now launch
     logger.info(f"Launching vQPU-{vqpu_id}")
-    future = await launch_vqpu.submit(
+    # old prefect 2 where async task must be awaited
+    # future = await launch_vqpu.submit(
+    #     myqpuworkflow=myqpuworkflow,
+    #     vqpu_id=vqpu_id,
+    #     arguments=arguments,
+    #     vqpu_backend=vqpu_backend,
+    # )
+    # using submit_compat to wrap prefect 3 into awaiting
+    future = await submit_compat(
+        launch_vqpu,
         myqpuworkflow=myqpuworkflow,
         vqpu_id=vqpu_id,
         arguments=arguments,
         vqpu_backend=vqpu_backend,
     )
-    await future.result()
+    # await future.result()
+    await result_from_future_compat(future)
 
     # now run it
-    logger.info(
-        f"vQPU-{vqpu_id} running and will keep running till circuits complete or hit walltime ... "
-    )
-    future = await run_vqpu.submit(
-        myqpuworkflow=myqpuworkflow, vqpu_id=vqpu_id, walltime=walltime
-    )
-    await future.result()
+    logger.info(f"vQPU-{vqpu_id} running and will keep running till circuits complete or hit walltime ... ")
+    future = await submit_compat(run_vqpu, myqpuworkflow=myqpuworkflow, vqpu_id=vqpu_id, walltime=walltime)
+    # await future.result()
+    await result_from_future_compat(future)
 
     # once the run has finished, shut it down
-    future = await shutdown_vqpu.submit(myqpuworkflow=myqpuworkflow, vqpu_id=vqpu_id)
-    await future.result()
+    # future = await shutdown_vqpu.submit(myqpuworkflow=myqpuworkflow, vqpu_id=vqpu_id)
+    # await future.result()
+    future = await submit_compat(shutdown_vqpu, myqpuworkflow=myqpuworkflow, vqpu_id=vqpu_id)
+    await result_from_future_compat(future)
 
 
 async def postprocessing_histo_plot(
@@ -224,7 +236,7 @@ async def postprocessing_histo_plot(
     """
     logger = get_run_logger()
     libcheck = check_python_installation("matplotlib")
-    if libcheck == False:
+    if not libcheck:
         logger("Missing matplotlib, not producing histogram")
         return data
     import matplotlib.pyplot as plt
@@ -282,9 +294,7 @@ async def run_circuit_vqpu(
         Tuple[Dict[str, int], int]: Dictionary results from a circuit that consists of bitstrings and counts along with the id of this task running the circuit
     """
     myqpuworkflow.checkbackends(checktype="circuit")
-    myqpuworkflow.checkcircuitreqs(
-        circuitfunc=circuitfunc, qpu_id=vqpu_id, circ_qpu_reqs=circ_qpu_reqs
-    )
+    myqpuworkflow.checkcircuitreqs(circuitfunc=circuitfunc, qpu_id=vqpu_id, circ_qpu_reqs=circ_qpu_reqs)
 
     results = circuitfunc(remote, arguments)
     task_run_id = get_task_run_id()
@@ -387,8 +397,10 @@ async def run_circuit(
     Returns:
         Tuple[Dict[str, int], int]: Dictionary results from a circuit that consists of bitstrings and counts along with the id of this task running the circuit
     """
-    if backend_sel == None and vqpu_id != None and remote != None:
-        future = await run_circuit_vqpu.submit(
+    if backend_sel is None and vqpu_id is not None and remote is not None:
+        # future = await run_circuit_vqpu.submit(
+        future = await submit_compat(
+            run_circuit_vqpu,
             myqpuworkflow=myqpuworkflow,
             circuitfunc=circuitfunc,
             arguments=arguments,
@@ -396,16 +408,20 @@ async def run_circuit(
             remote=remote,
             circ_qpu_reqs=circ_qpu_reqs,
         )
-    elif backend_sel == None and vqpu_id == None and remote != None:
-        future = await run_circuit_remote.submit(
+    elif backend_sel is None and vqpu_id is None and remote is not None:
+        # future = await run_circuit_remote.submit(
+        future = await submit_compat(
+            run_circuit_remote,
             myqpuworkflow=myqpuworkflow,
             circuitfunc=circuitfunc,
             arguments=arguments,
             remote=remote,
             circ_qpu_reqs=circ_qpu_reqs,
         )
-    elif backend_sel != None and vqpu_id == None and remote == None:
-        future = await run_circuit_sim.submit(
+    elif backend_sel is not None and vqpu_id is None and remote is None:
+        # future = await run_circuit_sim.submit(
+        future = await submit_compat(
+            run_circuit_sim,
             myqpuworkflow=myqpuworkflow,
             circuitfunc=circuitfunc,
             arguments=arguments,
@@ -420,7 +436,8 @@ async def run_circuit(
         message += "Terminating."
         raise RuntimeError(message)
 
-    results, task_run_id = await future.result()
+    # results, task_run_id = await future.result()
+    results, task_run_id = await result_from_future_compat(future)
     return results, task_run_id
 
 
@@ -507,7 +524,7 @@ async def run_circuitandpost_vqpu(
     results["post"] = {"results": None, "name": None, "id": None}
     logger.debug(f"{circ.__name__} with {circ_id} results: {circ_results}")
     # results['post'] = {'results': None, 'name': None, 'id': None}
-    if post != None and post != postprocessing_histo_plot:
+    if post is not None and post != postprocessing_histo_plot:
         future = await run_postprocess.submit(
             myqpuworkflow=myqpuworkflow,
             postprocessfunc=post,
@@ -613,7 +630,7 @@ async def circuits_vqpu_workflow(
 
     Args:
         myqpuworkflow (HybridQuantumWorkflowBase): hybrid workflow class that manages circuit workflow
-        circuits (List[Callable | Tuple[Callable, Callable] | Tuple[Callable, QPUMetaData] | Tuple[Tuple[Callable, QPUMetaData], Callable]]): circuits (and postprocessing and possible circuit requirments) to run
+        circuits (List[Callable | Tuple[Callable, Callable] | Tuple[Callable, QPUMetaData] | Tuple[Tuple[Callable, QPUMetaData], Callable]]): circuits (and postprocessing and possible circuit requirements) to run
         vqpu_id (int): vqpu id
         arguments (str): string of arguments to pass extra options to launching of vqpu
         delay_before_start (float): how much time to wait before running circuits
@@ -627,9 +644,7 @@ async def circuits_vqpu_workflow(
     # clean-up any events
     # myqpuworkflow.cleanupbeforestart(vqpu_id = vqpu_id)
     logger = get_run_logger()
-    logger.info(
-        f"Delay of {delay_before_start} seconds before starting circuit submission ... "
-    )
+    logger.info(f"Delay of {delay_before_start} seconds before starting circuit submission ... ")
     await asyncio.sleep(delay_before_start)
     logger.info(f"Waiting for vqpu-{vqpu_id} to start ... ")
     remote = await myqpuworkflow.getremoteaftervqpulaunch(vqpu_id=vqpu_id)
@@ -700,7 +715,7 @@ async def circuits_with_nqvpuqs_workflow(
         logger.info(f"Delay of {delay_before_start} seconds before starting ... ")
         await asyncio.sleep(delay_before_start)
 
-    if vqpu_ids_subset == None:
+    if vqpu_ids_subset is None:
         vqpu_ids_subset = myqpuworkflow.vqpu_ids
     else:
         if not all(item in myqpuworkflow.vqpu_ids for item in vqpu_ids_subset):
@@ -765,9 +780,7 @@ def run_workflow_circuits_with_nqvpuqs(
     task_run_name="Run_cpu_{exec}",
     # result_serializer=HybridQuantumWorkflowSerializer(),
 )
-async def run_cpu(
-    exec: str, arguments: str, myqpuworkflow: HybridQuantumWorkflowBase | None = None
-) -> None:
+async def run_cpu(exec: str, arguments: str, myqpuworkflow: HybridQuantumWorkflowBase | None = None) -> None:
     """Running CPU based programs.
 
     Args:
@@ -817,6 +830,7 @@ async def run_gpu(
     process = run_a_process(cmds)
     logger.info("Finished GPU task")
 
+
 @task(
     retries=10,
     retry_delay_seconds=2,
@@ -824,7 +838,7 @@ async def run_gpu(
 )
 def run_get_gpu_info() -> Tuple[int, str]:
     return get_num_gpus()
-    
+
 
 @flow(
     name="Simple CPU flow",
@@ -860,10 +874,14 @@ async def cpu_workflow(
     for exec, args in zip(execs, arguments):
         logger.info(f"Running {exec} with {args}")
         futures.append(
-            await run_cpu.submit(myqpuworkflow=myqpuworkflow, exec=exec, arguments=args)
+            # older prefect2 had to await a task. prefect 3 does not. Created a wrapper
+            # that handles this submission so that it is always awaitable
+            # await run_cpu.submit(myqpuworkflow=myqpuworkflow, exec=exec, arguments=args)
+            await submit_compat(run_cpu, myqpuworkflow=myqpuworkflow, exec=exec, arguments=args)
         )
     for f in futures:
-        await f.result()
+        # await f.result()
+        await result_from_future_compat(f)
 
     logger.info("Finished CPU flow")
 
@@ -900,7 +918,7 @@ async def gpu_workflow(
     # submit the task and wait for results
     futures = []
     # get number of gpus available to chunk submission of tasks
-    
+
     future = run_get_gpu_info.submit()
     ngpus, gputype = future.result()
     logger.info(f"Running on {ngpus} {gputype} gpus")
@@ -908,17 +926,15 @@ async def gpu_workflow(
     offset = 0
     for i in range(nchunks):
         chunksize = int(np.min([len(execs) - offset, ngpus]))
-        for exec, args in zip(
-            execs[offset : offset + chunksize], arguments[offset : offset + chunksize]
-        ):
+        for exec, args in zip(execs[offset : offset + chunksize], arguments[offset : offset + chunksize]):
             logger.info(f"Running {exec} with {args}")
             futures.append(
-                await run_gpu.submit(
-                    myqpuworkflow=myqpuworkflow, exec=exec, arguments=args
-                )
+                # await run_gpu.submit(
+                await submit_compat(run_gpu, myqpuworkflow=myqpuworkflow, exec=exec, arguments=args)
             )
         for f in futures:
-            await f.result()
+            # await f.result()
+            await result_from_future_compat(f)
         offset += chunksize
     logger.info("Finished GPU flow")
 
@@ -967,7 +983,7 @@ def TaskForSillyTestClass(obj1: SillyTestClass, obj2: SillyTestClass):
 
 @flow()
 def FlowForSillyTestClass(baseobj: SillyTestClass | None = None):
-    if baseobj != None:
+    if baseobj is not None:
         baseobj.x = baseobj.y
     obj1 = SillyTestClass(x=100)
     obj2 = SillyTestClass(x=0)
@@ -976,9 +992,7 @@ def FlowForSillyTestClass(baseobj: SillyTestClass | None = None):
 
 
 @flow
-def RunSillyFlowswithUpdateDaskTaskRunner(
-    taskrunner: DaskTaskRunner, baseobj: SillyTestClass
-):
+def RunSillyFlowswithUpdateDaskTaskRunner(taskrunner: DaskTaskRunner, baseobj: SillyTestClass):
     # lets construct another DaskTaskRunner
     otherrunner = DaskTaskRunner(
         cluster_class=taskrunner.cluster_class,  # Reuse the same cluster class
@@ -988,7 +1002,7 @@ def RunSillyFlowswithUpdateDaskTaskRunner(
         },  # Modify the number of workers
         adapt_kwargs=taskrunner.adapt_kwargs,  # Keep the same adapt_kwargs
     )
-    if baseobj != None:
+    if baseobj is not None:
         baseobj.x = baseobj.y
     obj1 = SillyTestClass(x=-100)
     obj2 = SillyTestClass(x=-200)
@@ -996,3 +1010,172 @@ def RunSillyFlowswithUpdateDaskTaskRunner(
     newflow = FlowForSillyTestClass.with_options(task_runner=otherrunner)
     newflow(baseobj=obj2)
     future.result()
+
+
+def __get_task_hash(input: str, hash_length: int) -> str:
+    # Create a SHA-256 hash object
+    sha256_hash = hashlib.sha256()
+    # Update the hash object with the input bytes
+    sha256_hash.update(input.encode("utf-8"))
+    # take the first hash_length from the hash
+    return sha256_hash.hexdigest()[:hash_length]
+
+
+def limit_concurrent_tasks(
+    max_task_submissions: int = 4096,
+    max_active_task: int = 1024,
+    sleep_time_submission: float = 10,
+    sleep_time_active_tasks_poll: float = 100,
+    hash_length: int = 8,
+):
+    """
+    Decorator that limits the number of concurrent tasks.
+
+    Args:
+        max_task_submissions (int): Max number of task submissions before pausing
+        max_active_task (int): Max number of active tasks allowed
+        sleep_time_submission (float): Time to sleep after submissions
+        sleep_time_active_tasks_poll (float): Time to sleep between checks of active tasks
+        hash_length (int): Length of hash to use for task identification
+
+    Usage:
+        @task
+        @limit_concurrent_tasks(max_active_task=100)
+        def my_task(arg):
+            return process(arg)
+
+        # Call with list of arguments
+        results = my_task(args_list)
+    """
+
+    def decorator(func: Callable) -> Callable:
+        @wraps(func)
+        def wrapper(args: List[Any]) -> List[Any]:
+            """
+            Wrapper that runs tasks with concurrency limits.
+
+            Args:
+                args (List[Any]): List of arguments to submit as tasks
+
+            Returns:
+                List[Any]: List of results from the tasks
+            """
+            counter = 0
+            active = []
+            futures = {}
+            results = []
+            ntasks = len(args)
+
+            # Submit tasks with concurrency control
+            for arg in args:
+                hexkey = __get_task_hash(f"arg_{counter} {arg}", hash_length)
+                # Submit the task
+                futures[hexkey] = func.submit(arg)
+                active.append(hexkey)
+                counter += 1
+
+                # Pause after max_task_submissions
+                if counter % max_task_submissions == 0:
+                    time.sleep(sleep_time_submission)
+
+                # Wait if too many active tasks
+                while len(active) >= max_active_task:
+                    for key in active:
+                        if futures[key] is not None:
+                            state = get_state_compat(futures[key])
+                            if state.is_final():
+                                active.remove(key)
+                    time.sleep(sleep_time_active_tasks_poll)
+
+            # Collect results in order of the args list
+            counter = 0
+            for arg in args:
+                hexkey = __get_task_hash(f"arg_{counter} {arg}", hash_length)
+                results.append(futures[hexkey].result())
+                counter += 1
+
+            return results
+
+        return wrapper
+
+    return decorator
+
+
+def run_tasks_with_concurrency_limit(
+    task_func_wrapper: Task | List[Task],
+    args: List[str],
+    max_task_submissions: int = 4096,
+    max_active_task: int = 1024,
+    sleep_time_submission: float = 10,
+    sleep_time_active_tasks_poll: float = 100,
+    hash_length: int = 8,
+) -> List[Any]:
+    """
+    Runs a loop submitting tasks to a task function wrapper (e.g., DaskTaskRunner)
+    while controlling the number of active tasks and submission rate. More flexible than decorator
+    as it can have different limits per call and can handle list of task function wrappers.
+
+    Args:
+        task_func_wrapper (Task or List[Task]): The task function wrapper(s) used to submit tasks
+        args (List[str]): List of arguments to submit as tasks
+        max_task_submissions (int): Max number of task submissions before pausing
+        max_active_task (int): Max number of active tasks allowed
+        sleep_time_submission (float): Time to sleep after submissions
+        sleep_time_active_tasks_poll (float): Time to sleep between checks of active tasks
+        hash_length (int): Length of hash to use for task identification
+
+    Returns:
+        List[Any], a List of results from the tasks
+    """
+    counter = 0
+    active = []
+    futures = {}
+    results = []
+    logger = get_run_logger()
+    ntasks = len(args)
+    task_list = False
+    if isinstance(task_func_wrapper, list):
+        if ntasks != len(task_func_wrapper):
+            logger.warning("Task list does not match arg list length. Running minimum number of either")
+            if ntasks < len(task_func_wrapper):
+                logger.warning("Truncating task function list to match args length")
+            else:
+                logger.warning("Truncating args list to match task function length")
+            ntasks = np.min([ntasks, len(task_func_wrapper)])
+        task_list = True
+    else:
+        task_func = task_func_wrapper
+    logger.info(f"Submitting {ntasks} tasks to task runner")
+    logger.info(
+        f"Total number of concurrent tasks {np.min([ntasks, max_active_task])}, "
+        f"running in {np.ceil(ntasks/max_active_task)} chunks."
+    )
+    for i in range(ntasks):
+        arg = args[i]
+        if task_list:
+            task_func = task_func_wrapper[i]
+        hexkey = __get_task_hash(f"arg_{i} {arg}", hash_length)
+        futures[hexkey] = task_func.submit(arg)
+        active.append(hexkey)
+        counter += 1
+        if counter % max_task_submissions == 0:
+            logger.info(f"Pausing task submission for {sleep_time_submission} seconds to not overload database")
+            time.sleep(sleep_time_submission)
+        while len(active) >= max_active_task:
+            for key in active:
+                if futures[key] is not None:
+                    state = get_state_compat(futures[key])
+                    if state.is_final():
+                        active.remove(key)
+            if len(active) < max_active_task:
+                break
+            logger.info("Pausing task submission till number active is reduced. ")
+            time.sleep(sleep_time_active_tasks_poll)
+    logger.info("All tasks submitted. Gathering results.")
+    # collect results in order of the args list
+    counter = 0
+    for arg in args:
+        hexkey = __get_task_hash(f"arg_{counter} {arg}", hash_length)
+        results.append(futures[hexkey].result())
+        counter += 1
+    return results

@@ -17,7 +17,6 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
-    Union,
     Generator,
     Callable,
 )
@@ -36,6 +35,8 @@ from .utils import (
     upload_image_as_artifact,
     SlurmInfo,
     EventFile,
+    result_from_future_compat,
+    submit_compat,
 )
 from .vqpubase import (
     QPUMetaData,
@@ -50,7 +51,7 @@ from prefect.artifacts import Artifact
 from prefect.context import get_run_context, TaskRunContext
 from prefect.serializers import Serializer, JSONSerializer
 
-# AWS imports: Import QuEra bloqade modules
+# quera imports: Import QuEra bloqade modules
 libcheck = check_python_installation("bloqade")
 if not libcheck:
     raise ImportError("Missing bloqade library, cannot interact with QuEra QPUs")
@@ -68,17 +69,24 @@ def quera_check_credentials(report_keys: bool = False) -> Dict[str, str]:
     Returns:
         Tuple of relevant information : message, and relevant access information like access_key
     Raises:
-        RuntimeErorr if ZAPIER_WEBHOOK_KEY not defined
+        RuntimeError if ZAPIER_WEBHOOK_KEY not defined
     """
     message: str = ""
-    aws_profile = os.getenv("ZAPIER_WEBHOOK_KEY")
-    if aws_profile is None:
+    access_key = os.getenv("ZAPIER_WEBHOOK_KEY")
+    if access_key is None:
         raise RuntimeError(
             "QuEra ZAPIER_WEBHOOK_KEY not defined. Will be unable to access QuEra. Please export ZAPIER_WEBHOOK_KEY env var"
         )
-    access_key = os.getenv("ZAPIER_WEBHOOK_KEY")
     zapierurl = os.getenv("ZAPIER_WEBHOOK_URL")
+    if zapierurl is None:
+        raise RuntimeError(
+            "QuEra ZAPIER_WEBHOOK_URL not defined. Will be unable to access QuEra. Please export ZAPIER_WEBHOOK_URL env var"
+        )
     vercelurl = os.getenv("VERCEL_API_URL")
+    if vercelurl is None:
+        raise RuntimeError(
+            "QuEra VERCEL_API_URL not defined. Will be unable to access QuEra. Please export VERCEL_API_URL env var"
+        )
     message += "QuEra Credentials ---\n"
     message += f"ENV ZAPIER_WEBHOOK_URL: {zapierurl}\n"
     message += f"ENV VERCEL_API_URL: {vercelurl}\n"
@@ -97,7 +105,7 @@ def quera_parse_args(arguments: str) -> argparse.Namespace:
     """Parse arguments related to quera bloqade access
     Args:
         args (str) : string of arguments
-    Retursn:
+    Returns:
         Returns the parsed args
     """
     # Create the parser
@@ -163,7 +171,7 @@ async def quera_get_metadata(arguments: str | argparse.Namespace) -> QPUMetaData
     retries=5,
     retry_delay_seconds=100,
     timeout_seconds=600,
-    task_run_name="Task-Launch-AWS-QPU-{qpu_id}",
+    task_run_name="Task-Launch-QUERA-QPU-{qpu_id}",
     # result_serializer=HybridQuantumWorkflowSerializer(),
 )
 async def launch_quera_qpu(
@@ -214,16 +222,13 @@ async def run_quera_qpu(
     Args:
         myqpuworkflow (HybridQuantumWorkflowBase) : hybrid workflow class that manages events to run vqpu till shutdown signal generated
         qpu_id (int): The qpu id
-        arguments (str): arguments to pass to the check function that returns if the aws qpu is online
+        arguments (str): arguments to pass to the check function that returns if the quera qpu is online
         walltime (float): Walltime to wait before shutting down qpu circuit submission
-        sampling (float): how often to poll the aws service to see if device is online
-        profile_info (Tuple[str,str]): if passed, set the AWS_PROFILE environment variable and AWS_DEFAULT_REGION
+        sampling (float): how often to poll the quera service to see if device is online
 
     """
     logger = get_run_logger()
-    logger.info(
-        f"QPU-{qpu_id} running and will keep running till: circuits complete, walltime or qpu down ... "
-    )
+    logger.info(f"QPU-{qpu_id} running and will keep running till: circuits complete, walltime or qpu down ... ")
     # generate a list of asyncio tasks to determine when to proceed and shutdown the vqpu
     tasks = [
         asyncio.create_task(myqpuworkflow.task_circuitcomplete(vqpu_id=qpu_id)),
@@ -276,7 +281,7 @@ async def shutdown_quera_qpu(
 
 @flow(
     name="Launch vQPU Flow",
-    flow_run_name="launch_aws_qpu_{qpu_id}_flow_on-{date:%Y-%m-%d:%H:%M:%S}",
+    flow_run_name="launch_quera_qpu_{qpu_id}_flow_on-{date:%Y-%m-%d:%H:%M:%S}",
     description="Launching QuEra QPU access with the appropriate task runner",
     retries=3,
     retry_delay_seconds=10,
@@ -309,28 +314,36 @@ async def launch_quera_qpu_workflow(
     logger.info(creds["message"])
 
     # now launch
-    future = await launch_quera_qpu.submit(
+    # future = await launch_quera_qpu.submit(
+    future = await submit_compat(
+        launch_quera_qpu,
         myqpuworkflow=myqpuworkflow,
         qpu_id=qpu_id,
         arguments=arguments,
     )
-    await future.result()
+    # await future.result()
+    await result_from_future_compat(future)
 
     # now run it
     # qpu_data = myqpuworkflow.active_qpus[qpu_id]
     qpu_data = await myqpuworkflow.getqpudata(qpu_id)
     logger.info(
-        f"AWS QPU-{qpu_id} {qpu_data.name} online and will keep running till circuits complete, offline or hit walltime ... "
+        f"QuEra QPU-{qpu_id} {qpu_data.name} online and will keep running till circuits complete, offline or hit walltime ... "
     )
-    future = await run_quera_qpu.submit(
+    # future = await run_quera_qpu.submit(
+    future = await submit_compat(
+        run_quera_qpu,
         myqpuworkflow=myqpuworkflow,
         qpu_id=qpu_id,
         arguments=arguments,
         sampling=sampling,
         walltime=walltime,
     )
-    await future.result()
+    # await future.result()
+    await result_from_future_compat(future)
 
     # once the run has finished, shut it down
-    future = await shutdown_quera_qpu.submit(myqpuworkflow=myqpuworkflow, qpu_id=qpu_id)
-    await future.result()
+    # future = await shutdown_quera_qpu.submit(myqpuworkflow=myqpuworkflow, qpu_id=qpu_id)
+    future = await submit_compat(shutdown_quera_qpu, myqpuworkflow=myqpuworkflow, qpu_id=qpu_id)
+    # await future.result()
+    await result_from_future_compat(future)

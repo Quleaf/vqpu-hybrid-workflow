@@ -18,7 +18,6 @@ from typing import (
     NamedTuple,
     Optional,
     Tuple,
-    Union,
     Generator,
     Callable,
 )
@@ -35,7 +34,10 @@ from .utils import (
     get_flow_runs,
     upload_image_as_artifact,
     SlurmInfo,
+    PBSInfo,
     EventFile,
+    submit_compat,
+    result_from_future_compat,
 )
 from .vqpubase import (
     QPUMetaData,
@@ -68,7 +70,7 @@ def aws_check_credentials(report_keys: bool = False) -> Dict[str, str]:
     Returns:
         Tuple of relevant information : message, AWS_PROFILE and AWS_DEFAULT_REGION
     Raises:
-        RuntimeErorr if AWS_PROFILE not defined
+        RuntimeError if AWS_PROFILE not defined
     """
     message: str = ""
     aws_profile = os.getenv("AWS_PROFILE")
@@ -101,16 +103,16 @@ def aws_braket_parse_args(arguments: str) -> argparse.Namespace:
     """Parse arguments related to aws braket qpus
     Args:
         args (str) : string of arguments
-    Retursn:
+    Returns:
         Returns the parsed args
     """
     # Create the parser
     parser = argparse.ArgumentParser(description="Process AWS args")
     # Add device
     parser.add_argument(
-        "--awsdevice",
+        "--braketdevice",
         type=str,
-        help="AWS Device. For names with a space, replace with __ ",
+        help="AWS Braket Device. For names with a space, replace with __ ",
         required=True,
     )
     # Add something else
@@ -118,7 +120,9 @@ def aws_braket_parse_args(arguments: str) -> argparse.Namespace:
     return get_argparse_args(arguments=arguments, parser=parser)
 
 
-async def aws_braket_check_qpu(arguments: str | argparse.Namespace) -> Tuple[bool, str]:
+async def aws_braket_check_qpu(
+    arguments: str | argparse.Namespace,
+) -> Tuple[bool, str]:
     """Wrapper to check if aws qpu is available.
     Args:
         args (str) : arguments to parse
@@ -131,30 +135,32 @@ async def aws_braket_check_qpu(arguments: str | argparse.Namespace) -> Tuple[boo
     else:
         args = arguments
     message: str = ""
-    devices = AwsDevice.get_devices(names=args.awsdevice)
+    devices = AwsDevice.get_devices(names=[args.braketdevice])
     avail: bool = True
     if len(devices) == 0:
         availdevices = AwsDevice.get_devices(types=["QPU"])
-        message = f"Device {args.awsdevice} not found in list of AWS hosted devices."
+        message = f"Device {args.braketdevice} not found in list of AWS hosted devices."
         message += f"Available devices :\n {availdevices}"
         raise ValueError(message)
     elif len(devices) > 1:
-        message = f"More than one device found with name similar to {args.awsdevice}. "
+        message = f"More than one device found with name similar to {args.braketdevice}. "
         message += "Please adjust device name for search."
         raise ValueError(message)
-    devices = AwsDevice.get_devices(names=[args.awsdevice], statuses=["ONLINE"])
+    devices = AwsDevice.get_devices(names=[args.braketdevice], statuses=["ONLINE"])
     if len(devices) == 0:
         availdevices = AwsDevice.get_devices(statuses=["ONLINE"])
-        message = f"Device {args.awsdevice} is offline. "
+        message = f"Device {args.braketdevice} is offline. "
         message += "Current devices online are: \n"
         message += f"{availdevices}"
         avail = False
     else:
-        message = f"Device {args.awsdevice} online."
+        message = f"Device {args.braketdevice} online."
     return (avail, message)
 
 
-async def aws_braket_get_metadata(arguments: str | argparse.Namespace) -> QPUMetaData:
+async def aws_braket_get_metadata(
+    arguments: str | argparse.Namespace,
+) -> QPUMetaData:
     """Return the metadata about the QPU
     Args:
         arguments (str|argparse.Namespace): arguments that contain the name of the device
@@ -163,7 +169,7 @@ async def aws_braket_get_metadata(arguments: str | argparse.Namespace) -> QPUMet
         args = aws_braket_parse_args(arguments)
     else:
         args = arguments
-    device = AwsDevice.get_devices(names=args.awsdevice)[0]
+    device = AwsDevice.get_devices(names=[args.braketdevice])[0]
     qubit_count = device.properties.paradigm.qubitCount
     # there are issues with connectivity graph for certain devices and also issue with getting supported gates
     connectivity_graph = None
@@ -231,7 +237,7 @@ async def launch_aws_braket_qpu(
         qpu_id=qpu_id,
         qpu_data=qpu_data,
     )
-    logger.info(f"Running AWS QPU-{qpu_id} {args.awsdevice} ... ")
+    logger.info(f"Running AWS QPU-{qpu_id} {args.braketdevice} ... ")
 
 
 @task(
@@ -259,9 +265,7 @@ async def run_aws_braket_qpu(
 
     """
     logger = get_run_logger()
-    logger.info(
-        f"QPU-{qpu_id} running and will keep running till: circuits complete, walltime or qpu down ... "
-    )
+    logger.info(f"QPU-{qpu_id} running and will keep running till: circuits complete, walltime or qpu down ... ")
     # generate a list of asyncio tasks to determine when to proceed and shutdown the vqpu
     if profile_info is not None:
         os.environ["AWS_PROFILE"] = profile_info[0]
@@ -350,12 +354,15 @@ async def launch_aws_braket_qpu_workflow(
     profile_info = (creds["profile"], creds["region"])
 
     # now launch
-    future = await launch_aws_braket_qpu.submit(
+    #  future = await launch_aws_braket_qpu.submit(
+    future = await submit_compat(
+        launch_aws_braket_qpu,
         myqpuworkflow=myqpuworkflow,
         qpu_id=qpu_id,
         arguments=arguments,
     )
-    await future.result()
+    # await future.result()
+    await result_from_future_compat(future)
 
     # now run it
     # qpu_data = myqpuworkflow.active_qpus[qpu_id]
@@ -363,17 +370,20 @@ async def launch_aws_braket_qpu_workflow(
     logger.info(
         f"AWS QPU-{qpu_id} {qpu_data.name} online and will keep running till circuits complete, offline or hit walltime ... "
     )
-    future = await run_aws_braket_qpu.submit(
+    # future = await run_aws_braket_qpu.submit(
+    future = await submit_compat(
+        run_aws_braket_qpu,
         myqpuworkflow=myqpuworkflow,
         qpu_id=qpu_id,
         arguments=arguments,
         sampling=sampling,
         walltime=walltime,
     )
-    await future.result()
+    # await future.result()
+    await result_from_future_compat(future)
 
     # once the run has finished, shut it down
-    future = await shutdown_aws_braket_qpu.submit(
-        myqpuworkflow=myqpuworkflow, qpu_id=qpu_id
-    )
-    await future.result()
+    # future = await shutdown_aws_braket_qpu.submit(
+    future = await submit_compat(shutdown_aws_braket_qpu, myqpuworkflow=myqpuworkflow, qpu_id=qpu_id)
+    # await future.result()
+    await result_from_future_compat(future)

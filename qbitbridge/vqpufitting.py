@@ -20,6 +20,8 @@ from .utils import (
     save_artifact,
     upload_image_as_artifact,
     check_file_can_be_created,
+    submit_compat,
+    result_from_future_compat,
 )
 from prefect.artifacts import Artifact
 import asyncio
@@ -33,9 +35,11 @@ libcheck = check_python_installation("emcee")
 if not libcheck:
     raise ImportError("Missing emcee library, cannot run fitting tasks")
 import emcee
-import corner
 
-# import dynesty
+libcheck = check_python_installation("corner")
+if not libcheck:
+    raise ImportError("Missing corner library, cannot plot results")
+import corner
 
 libcheck = check_python_installation("h5py")
 if not libcheck:
@@ -107,9 +111,7 @@ class LikelihoodModel:
         self.Xlims = np.zeros([self.data_ndim, 2])
         if self.data_ndim > 1:
             for i in range(self.data_ndim):
-                self.Xlims[i][:] = np.array(
-                    [np.min(self.X[:, i]), np.max(self.X[:, i])]
-                )
+                self.Xlims[i][:] = np.array([np.min(self.X[:, i]), np.max(self.X[:, i])])
         else:
             self.Xlims = np.array([np.min(self.X), np.max(self.X)])
         if self.param_labels is None:
@@ -121,17 +123,13 @@ class LikelihoodModel:
                     RuntimeWarning,
                 )
                 cursize: int = len(self.param_labels)
-                self.param_labels += [
-                    f"param-{i}" for i in range(cursize, self.model_dim)
-                ]
+                self.param_labels += [f"param-{i}" for i in range(cursize, self.model_dim)]
             elif len(self.param_labels) > self.model_dim:
                 warnings.warn(
                     "label mismatch, have more labels than model parameters. Ignoring other labels",
                     RuntimeWarning,
                 )
-                self.param_labels = [
-                    self.param_labels[i] for i in range(self.model_dim)
-                ]
+                self.param_labels = [self.param_labels[i] for i in range(self.model_dim)]
 
     def load_data(self):
         """
@@ -212,13 +210,15 @@ class LikelihoodFit:
             params.append((label, values))
         # need to also parse the noise, calibration, connectivity data so that
         # they are not strings
-        return cls(
-            name=name, quantiles=quantiles, log_evidence=log_evidence, params=params
-        )
+        return cls(name=name, quantiles=quantiles, log_evidence=log_evidence, params=params)
 
 
 class LikelihoodModelRuntime:
     """Runtime options for running the fitting"""
+
+    dynestycheck = check_python_installation("dynesty")
+    # if dynestycheck:
+    #     from dynesty import
 
     allowed_sampler_types = ["emcee", "nestle", "dynesty"]
 
@@ -230,6 +230,7 @@ class LikelihoodModelRuntime:
         nsteps: int = 5000,
         nburnin: np.int64 | None = None,
         init_pos: np.ndarray | None = None,
+        run_model_evaluation_in_dask: bool = False,
         analysis_dask_runner: str | None = None,
         compare_plot: bool = True,
         quantiles: List[float] = [16.0, 50.0, 84.0],
@@ -249,6 +250,8 @@ class LikelihoodModelRuntime:
         """number to burn in before analysing"""
         self.init_pos = init_pos
         """initial position of walkers in model space"""
+        self.run_model_evaluation_in_dask = run_model_evaluation_in_dask
+        """whether model evaulations is run through dask runner as a task or overall sampler"""
         self.analysis_dask_runner = analysis_dask_runner
         """what dask runner to use when analysing data"""
         self.quantiles = quantiles
@@ -263,9 +266,7 @@ class LikelihoodModelRuntime:
         """whether to have emcee report progress"""
 
         if self.sampler_type not in self.allowed_sampler_types:
-            raise ValueError(
-                f"Sampler type {self.sampler_type} not allowed. Choose from {self.allowed_sampler_types}"
-            )
+            raise ValueError(f"Sampler type {self.sampler_type} not allowed. Choose from {self.allowed_sampler_types}")
         self.sampler_type = sampler_type
 
 
@@ -277,9 +278,7 @@ class LikelihoodSampler:
         model: LikelihoodModel,
         runargs: LikelihoodModelRuntime,
     ):
-        self.sampler: (
-            emcee.EnsembleSampler | None
-        )  # | add other options like dynesty, etc
+        self.sampler: emcee.EnsembleSampler | None  # | add other options like dynesty, etc
         """sampler for likelihood evaluation"""
         if runargs.sampler_type == "emcee":
             self.sampler = emcee.EnsembleSampler(
@@ -291,18 +290,14 @@ class LikelihoodSampler:
         else:
             self.sampler = None
 
-    def run_sampler(
-        self, init_pos: np.ndarray, nsteps: int, show_progress: bool
-    ) -> None:
+    def run_sampler(self, init_pos: np.ndarray, nsteps: int, show_progress: bool) -> None:
         """Run the sampler"""
         self.sampler.run_mcmc(init_pos, nsteps, progress=show_progress)
 
     def get_evidence(self) -> np.float64:
         """Calculate the evidencde"""
         log_probs = self.sampler.get_log_prob(flat=True)
-        log_evidence = np.float64(
-            np.logaddexp.reduce(log_probs) - np.log(len(log_probs))
-        )
+        log_evidence = np.float64(np.logaddexp.reduce(log_probs) - np.log(len(log_probs)))
         return log_evidence
 
 
@@ -441,9 +436,7 @@ async def model_report_fit(
         mcmc = np.percentile(flat_samples[:, i], quantiles)
         results[i][:] = mcmc[:]
         params.append((labels[i], mcmc))
-    modelfit = LikelihoodFit(
-        name=name, log_evidence=log_evidence, quantiles=quantiles, params=params
-    )
+    modelfit = LikelihoodFit(name=name, log_evidence=log_evidence, quantiles=quantiles, params=params)
     info = modelfit.__str__()
     logger.info(info)
     if fit_filename is not None:
@@ -481,9 +474,7 @@ async def model_retrieve_fit(
     stripname = name.lower().strip("-").strip("_").strip(" ")
     artifact = await Artifact.get(key=stripname)
     if artifact is None:
-        raise ValueError(
-            "asking workflow to get active qpu data but no active qpu found!"
-        )
+        raise ValueError("asking workflow to get active qpu data but no active qpu found!")
     data = dict(artifact)["data"]
     return LikelihoodFit.from_string(data)
 
@@ -508,7 +499,7 @@ async def model_save_chain(
     if labels is None:
         labels = [f"param-{i}" for i in range(ndim)]
     if fit_values is None:
-        fitvalues = await model_report_fit.fn(
+        fit_values = await model_report_fit.fn(
             name=model.name,
             flat_samples=flat_samples,
             labels=model.param_labels,
@@ -668,7 +659,9 @@ async def model_analysis_wrapper(
     if chain_filename is not None:
         chain_filename = f"{fitdir}/{chain_filename}"
 
-    future = await model_report_fit.submit(
+    # future = await model_report_fit.submit(
+    future = await submit_compat(
+        model_report_fit,
         name=model.name,
         flat_samples=flat_samples,
         labels=model.param_labels,
@@ -676,7 +669,8 @@ async def model_analysis_wrapper(
         log_evidence=log_evidence,
         fit_filename=fit_filename,
     )
-    fit_values = await future.result()
+    # fit_values = await future.result()
+    fit_values = await result_from_future_compat(future)
 
     # make plot directory
     plotdir = f"{outputdir}/plots/"
@@ -773,17 +767,6 @@ async def model_fit_and_analyse_workflow(
     myflow: HybridQuantumWorkflowBase,
     model: LikelihoodModel,
     fit_run_args: LikelihoodModelRuntime | None = None,
-    nwalkers: int = 32,
-    nsteps: int = 5000,
-    outputdir: str = "./",
-    nburnin: np.int64 | None = None,
-    init_pos: np.ndarray | None = None,
-    show_progress: bool = False,
-    analysis_dask_runner: str | None = None,
-    compare_plot: bool = True,
-    quantiles: List[np.float64] | None = None,
-    fit_filename: str | None = None,
-    chain_filename: str | None = None,
     date: datetime.datetime = datetime.datetime.now(),
 ):
     """Flow for fitting a model.
@@ -794,18 +777,28 @@ async def model_fit_and_analyse_workflow(
         analysis_dask_runner (str) : if provided, launch new flow to do analysis, otherwise, use same dask runner
     """
     logger = get_run_logger()
-    logger.info(f"Running sampler")
-    future = model_run_sampler.submit(
-        model=model,
-        nwalkers=fit_run_args.nwalkers,
-        nsteps=fit_run_args.nsteps,
-        init_pos=fit_run_args.init_pos,
-        show_progress=fit_run_args.show_progress,
-    )
-    logger.info(f"Flattening and analysing results ...")
-    fname = model.name + "_fit"
-    sampler = future.result()
-    if analysis_dask_runner is None:
+    logger.info("Running sampler")
+    # might want to change sampler runner to not be called as a task so that it can run
+    # through the appropriate resources when calling likelihood evaluations
+    if fit_run_args.run_model_evaluation_in_dask:
+        sampler = model_run_sampler.fn(
+            model=model,
+            nwalkers=fit_run_args.nwalkers,
+            nsteps=fit_run_args.nsteps,
+            init_pos=fit_run_args.init_pos,
+            show_progress=fit_run_args.show_progress,
+        )
+    else:
+        future = model_run_sampler.submit(
+            model=model,
+            nwalkers=fit_run_args.nwalkers,
+            nsteps=fit_run_args.nsteps,
+            init_pos=fit_run_args.init_pos,
+            show_progress=fit_run_args.show_progress,
+        )
+        sampler = future.result()
+    logger.info("Flattening and analysing results ...")
+    if fit_run_args.analysis_dask_runner is None:
         await model_analysis_wrapper(
             myflow=myflow,
             model=model,
@@ -817,9 +810,10 @@ async def model_fit_and_analyse_workflow(
             fit_filename=fit_run_args.fit_filename,
             chain_filename=fit_run_args.chain_filename,
         )
+
     else:
         analysis_flow = model_analysis_workflow.with_options(
-            task_runner=myflow.gettaskrunner(analysis_dask_runner)
+            task_runner=myflow.gettaskrunner(fit_run_args.analysis_dask_runner)
         )
         asyncio.run(
             analysis_flow(
@@ -862,9 +856,7 @@ async def multi_model_flow(
         fit_run_args = dict()
     for k in model_info.keys():
         m = model_info[k]
-        model_flows[k] = model_fit_and_analyse_workflow.with_options(
-            task_runner=myflow.gettaskrunner(m.dask_runner)
-        )
+        model_flows[k] = model_fit_and_analyse_workflow.with_options(task_runner=myflow.gettaskrunner(m.dask_runner))
         if k not in fit_run_args.keys():
             warnings.warn(
                 f"model {k} missing explicit runtime args, running with defaults",
@@ -883,13 +875,15 @@ async def multi_model_flow(
                 )
             )
     logger.info("Finished running models")
-    logger.info("Retriving models ... ")
+    logger.info("Retrieving models ... ")
     futures = dict()
     for k in model_info.keys():
-        futures[k] = await model_retrieve_fit.submit(name=model_info[k].name)
+        # futures[k] = await model_retrieve_fit.submit(name=model_info[k].name)
+        futures[k] = await submit_compat(model_retrieve_fit, name=model_info[k].name)
     fits = dict()
     for k in model_info.keys():
-        fits[k] = await futures[k].result()
+        # fits[k] = await futures[k].result()
+        fits[k] = await result_from_future_compat(futures[k])
     for k in model_info.keys():
         logger.info(fits[k])
     logger.info("Comparing models ... ")
@@ -897,7 +891,7 @@ async def multi_model_flow(
     names = [fits[k].name for k in model_info.keys()]
     imax = np.argmax(logZs)
     logger.info(f"Model with largest evidence {names[imax]} with logZ = {logZs[imax]}")
-    logger.info(f"Bayes factor logK of model with largest evidence ... ")
+    logger.info("Bayes factor logK of model with largest evidence relative to other models ... ")
     for i in range(logZs.size):
         if i == imax:
             continue
