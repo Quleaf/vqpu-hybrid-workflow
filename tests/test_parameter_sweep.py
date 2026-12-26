@@ -7,8 +7,12 @@ on a cluster.
 Reading OpenQASM 3 needs the ``qiskit_qasm3_import`` package. The tests that read a text are skipped
 without it; the others get their circuits built by hand, so the rest of the template is tested either
 way. The ``sim`` tests are not skipped: where they run, the package has to be there.
+
+Where a message is looked at, it is the part the template writes. What the parser, the importer or
+Qiskit say in their own words is theirs to change, and no test here depends on it.
 """
 
+import re
 import sys
 import json
 import math
@@ -34,6 +38,7 @@ from qbitbridge.algorithms.base import (
     validate_params,
 )
 from qbitbridge.algorithms.context import FlowContext
+from qbitbridge.algorithms.outputs import circuit_value
 from qbitbridge.algorithms.registry import get_algorithm
 
 pytest.importorskip("qiskit")
@@ -229,6 +234,7 @@ def test_valid_forms():
         ({"circuit": ""}, "circuit: the circuit is empty"),
         ({"circuit": " \n\t"}, "circuit: the circuit is empty"),
         ({"circuit": RY + "// " + "x" * 100_000}, "has 100119 characters; at most 100000 are supported"),
+        ({"circuit": RY.replace("OPENQASM 3.0;", "OPENQASM 2.0;")}, "circuit: the circuit says it is OpenQASM 2.0"),
         ({"sweep": THETA}, "sweep: give the sweep as a list of one or two parameters"),
         ({"sweep": "theta"}, "sweep: give the sweep as a list of one or two parameters"),
         ({"sweep": []}, "sweep: give at least one parameter to sweep"),
@@ -373,6 +379,14 @@ def test_describing_and_validating_need_no_qiskit():
         else:
             raise AssertionError("a foreign include was accepted")
 
+        # and so is a text that says it is not OpenQASM 3
+        try:
+            validate_params(spec, {**values, "circuit": text.replace("OPENQASM 3.0;", "OPENQASM 2.0;")})
+        except ParamError as error:
+            assert "the circuit says it is OpenQASM 2.0" in str(error), error
+        else:
+            raise AssertionError("an OpenQASM 2 text was accepted")
+
         # the plan has to read the circuit, and that is the part that needs Qiskit
         try:
             spec.plan(params)
@@ -383,25 +397,123 @@ def test_describing_and_validating_need_no_qiskit():
     assert proc.stdout.strip().endswith("ok")
 
 
-def test_reading_a_circuit_without_the_importer_says_what_to_install():
-    proc = run_python("""
+@pytest.mark.parametrize("missing", ["qiskit_qasm3_import", "openqasm3", "antlr4"])
+def test_reading_a_circuit_without_the_importer_says_what_to_install(missing):
+    proc = run_python(f"""
         import sys
-        sys.modules["qiskit_qasm3_import"] = None
+        sys.modules[{missing!r}] = None      # makes "import {missing}" raise ImportError
         from qbitbridge.algorithms import ParamError, get_algorithm, validate_params
 
         spec = get_algorithm("parameter-sweep")
         text = 'OPENQASM 3.0; include "stdgates.inc"; input float theta; qubit q; bit c; ry(theta) q; c = measure q;'
-        values = {"circuit": text, "sweep": [{"name": "theta", "start": 0, "stop": 1, "points": 3}], "observe": "1"}
+        values = {{"circuit": text, "sweep": [{{"name": "theta", "start": 0, "stop": 1, "points": 3}}], "observe": "1"}}
         try:
             spec.plan(validate_params(spec, values))
         except ParamError as error:
-            raise AssertionError(f"a missing package was blamed on the parameters: {error}")
+            raise AssertionError(f"a missing package was blamed on the parameters: {{error}}")
         except ImportError as error:
-            assert "qiskit_qasm3_import" in str(error) and "pip install" in str(error), error
+            assert 'needs the "qiskit-qasm3-import" package' in str(error), error
+            assert 'the "sim" extra of QBitBridge installs both' in str(error), error
             print("ok")
         """)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip().endswith("ok")
+
+
+# --- the version header of a circuit text --------------------------------------------------------------
+
+BODY = RY.replace("OPENQASM 3.0;\n", "")
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "OPENQASM 3.0;",
+        "OPENQASM 3;",
+        "OPENQASM 3.1;",
+        "OPENQASM\n\t3.0;",
+        "OPENQASM 03.00;",
+        "// a comment first\n/* and\n   another */\tOPENQASM 3.0;",
+        "// OPENQASM 2.0 was the header of the circuit this one was written from\nOPENQASM 3.0;",
+    ],
+)
+def test_the_openqasm_3_headers_are_let_through(header):
+    sweep.refuse_other_versions(header + "\n" + BODY)
+    params_of(one_axis(circuit=header + "\n" + BODY))
+
+
+@pytest.mark.parametrize(
+    "header, version",
+    [
+        ("OPENQASM 2.0;", "2.0"),
+        ("OPENQASM 2;", "2"),
+        ("OPENQASM 1.0;", "1.0"),
+        ("OPENQASM 4.0;", "4.0"),
+        ("OPENQASM 30;", "30"),
+        ("OPENQASM 3.2;", "3.2"),  # there is no such version, and not every parser says so
+        ("OPENQASM 3.0.1;", "3.0.1"),
+        ("OPENQASM\n\t2.0;", "2.0"),
+        ("OPENQASM2.0;", "2.0"),
+        ("// OPENQASM 3.0;\nOPENQASM 2.0;", "2.0"),  # the header is the one that is not a comment
+        ("/* OPENQASM 3.0; */ OPENQASM 2.0;", "2.0"),
+        ("\r\n \t// one\r// two\n/**/OPENQASM 2.0;", "2.0"),
+    ],
+)
+def test_any_other_version_is_refused_on_the_text(header, version):
+    text = header + "\n" + BODY
+    words = re.escape(f"the circuit says it is OpenQASM {version}; only OpenQASM 3.0 and 3.1 can be read")
+    with pytest.raises(ParamError, match=words):
+        sweep.refuse_other_versions(text)
+    with pytest.raises(ParamError, match="circuit: " + words):
+        validate_params(SPEC, one_axis(circuit=text))
+
+
+def test_a_long_version_is_not_quoted_in_full():
+    with pytest.raises(ParamError) as caught:
+        sweep.refuse_other_versions("OPENQASM " + "3" * 5000 + ";\n" + BODY)
+    assert "the circuit says it is OpenQASM 33333333333333333333...;" in str(caught.value)
+    assert len(str(caught.value)) < 200
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        BODY,  # no header at all
+        "// OPENQASM 2.0 was the header of the circuit this one was written from\n" + BODY,
+        "/* OPENQASM 2.0; */\n" + BODY,
+        # not headers, and so not this check's to refuse: each is a syntax error for the parser to report
+        "qubit[1] r;\nOPENQASM 2.0;\n" + BODY,
+        "OPENQASM;\n" + BODY,
+        "OPENQASMX 2.0;\n" + BODY,
+        "/* never closed OPENQASM 2.0;\n" + BODY,
+    ],
+)
+def test_a_text_without_a_version_header_is_let_through_by_the_version_check(text):
+    sweep.refuse_other_versions(text)
+
+
+@needs_importer
+@pytest.mark.parametrize("header", ["", "OPENQASM 3;\n", "OPENQASM 3.0;\n", "OPENQASM 3.1;\n"])
+def test_a_text_is_read_as_openqasm_3_with_or_without_its_header(header):
+    # with no header the text is read as OpenQASM 3: that is the choice made here, and the parser's too
+    circuit = sweep.parse_circuit(header + BODY + f"// header {header!r}\n")
+    assert (circuit.num_qubits, circuit.num_clbits) == (1, 1)
+    assert [parameter.name for parameter in circuit.parameters] == ["theta"]
+    assert SPEC.plan(params_of(one_axis(circuit=header + BODY))) == RunPlan(num_qubits=1, num_circuits=9, iterations=0)
+
+
+@needs_importer
+def test_a_text_that_says_it_is_not_openqasm_3_never_reaches_the_parser(monkeypatch):
+    from openqasm3 import parser
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the version must be refused before the text is parsed")
+
+    monkeypatch.setattr(parser, "parse", forbidden)
+    with pytest.raises(ParamError, match="the circuit says it is OpenQASM 2.0"):
+        sweep.parse_circuit(RY.replace("OPENQASM 3.0;", "OPENQASM 2.0;"))
+    with pytest.raises(ParamError, match="the only file a circuit may include"):
+        sweep.parse_circuit(RY + 'include "other.inc";\n')
 
 
 # --- reading a circuit text --------------------------------------------------------------------------
@@ -431,38 +543,103 @@ def test_an_input_parameter_that_no_gate_uses_is_still_a_parameter_of_the_circui
     assert sorted(parameter.name for parameter in sweep.parse_circuit(text).parameters) == ["spare", "theta"]
 
 
+# What the template writes around a parser's message. Which of the two it is, and what follows it, is
+# for the parser and the importer to decide.
+REFUSED = r"the circuit (is not valid OpenQASM 3: |could not be read as OpenQASM 3 \()"
+SYNTAX_ERROR = r"the circuit is not valid OpenQASM 3: line \d+, column \d+: syntax error at "
+
+
 @needs_importer
 @pytest.mark.parametrize(
     "text, words",
     [
-        (
-            RY.replace("ry(theta) q[0];", "ry(theta) q[0]"),
-            "not valid OpenQASM 3: line 7, column 1: syntax error at 'c'",
-        ),
-        (RY + "}\n", "line 8, column 1: syntax error at '}'"),
-        (RY.rstrip().rstrip(";"), "syntax error at the end of the text"),
-        (RY + 'x q[0] " ;\n', "line 8, column 8: token recognition error"),
-        (RY + "foo q[0];\n", "line 8, column 1: gate 'foo' is not defined"),
-        (RY + "rx(theta) q[4];\n", "could not be read as OpenQASM 3 .IndexError: index out of range."),
-        (RY.replace("OPENQASM 3.0;", "OPENQASM 2.0;"), "unsupported version '2.0'"),
-        (RY.replace("input float theta;", "input int theta;"), "only 'float' and 'angle' inputs are supported"),
-        (RY.replace("c[0] = measure q[0];", "measure q[0];"), "measurements must save their result"),
-        (RY + "input float theta;\n", "line 8"),
-        ("// nothing but a comment\n", "could not be read as OpenQASM 3 .AttributeError"),
+        (RY.replace("ry(theta) q[0];", "ry(theta) q[0]"), SYNTAX_ERROR),  # a semicolon is missing
+        (RY + "}\n", SYNTAX_ERROR),  # a brace too many
+        (RY.rstrip().rstrip(";"), SYNTAX_ERROR + "the end of the text"),  # the last semicolon is missing
+        (RY + 'x q[0] " ;\n', REFUSED),  # a character that starts nothing
+        (RY + "foo q[0];\n", REFUSED),  # a gate that is not defined
+        (RY + "rx(theta) q[4];\n", REFUSED),  # a qubit that is not there
+        (RY.replace("input float theta;", "input int theta;"), REFUSED),  # an input that is not a number
+        (RY.replace("c[0] = measure q[0];", "measure q[0];"), REFUSED),  # a measurement into nothing
+        (RY + "input float theta;\n", REFUSED),  # a name declared twice
     ],
 )
-def test_a_text_that_is_not_openqasm3_is_refused_with_the_parsers_message(text, words):
-    with pytest.raises(ParamError, match=words):
+def test_a_text_the_parser_refuses_is_refused_as_a_mistake_in_the_parameters(text, words):
+    with pytest.raises(ParamError, match=words) as caught:
         sweep.parse_circuit(text)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
     with pytest.raises(ParamError, match=words):
         SPEC.plan(params_of(one_axis(circuit=text)))
 
 
 @needs_importer
-def test_brackets_nested_too_deeply_are_refused_and_not_a_crash():
+def test_a_text_with_nothing_in_it_but_a_comment_is_refused_by_the_plan():
+    with pytest.raises(ParamError):
+        SPEC.plan(params_of(one_axis(circuit="// nothing but a comment\n")))
+
+
+@needs_importer
+def test_brackets_nested_very_deeply_are_a_mistake_in_the_parameters_and_not_a_crash():
     text = RY.replace("ry(theta)", "ry(" + "(" * 3000 + "theta" + ")" * 3000 + ")")
-    with pytest.raises(ParamError, match="nested too deeply"):
-        sweep.parse_circuit(text)
+    try:
+        sweep.parse_circuit(text)  # a parser that copes with it is welcome to
+    except ParamError:
+        pass
+
+
+@needs_importer
+def test_what_the_parser_and_the_importer_say_is_passed_on(monkeypatch):
+    import qiskit_qasm3_import
+    from openqasm3 import parser
+
+    def convert(program, **kwargs):
+        raise qiskit_qasm3_import.ConversionError("4,2: the importer's own words")
+
+    monkeypatch.setattr(qiskit_qasm3_import, "convert", convert)
+    with pytest.raises(ParamError) as caught:
+        sweep.parse_circuit(RY + "// for the importer\n")
+    assert str(caught.value) == "the circuit is not valid OpenQASM 3: line 4, column 3: the importer's own words"
+
+    def parse(source, **kwargs):
+        raise parser.QASM3ParsingError("L2:C5: the parser's own words")
+
+    monkeypatch.setattr(parser, "parse", parse)
+    with pytest.raises(ParamError) as caught:
+        sweep.parse_circuit(RY + "// for the parser\n")
+    assert str(caught.value) == "the circuit is not valid OpenQASM 3: line 2, column 6: the parser's own words"
+
+    def too_deep(source, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(parser, "parse", too_deep)
+    with pytest.raises(ParamError) as caught:
+        sweep.parse_circuit(RY + "// too deep\n")
+    assert str(caught.value) == "the circuit could not be read: its brackets are nested too deeply"
+
+    def unexpected(source, **kwargs):
+        raise KeyError("something the parser did not expect")
+
+    monkeypatch.setattr(parser, "parse", unexpected)
+    with pytest.raises(ParamError, match=r"the circuit could not be read as OpenQASM 3 \(KeyError: "):
+        sweep.parse_circuit(RY + "// unexpected\n")
+
+
+def test_the_position_of_a_syntax_error_is_spelled_out():
+    # a parser that stops at a token says so underneath its error, in the cause, and not in its message
+    class Token:
+        line, column, text = 5, 0, "cx"
+
+    class Stopped(Exception):
+        offendingToken = Token()
+
+    def failure(token_text: str) -> Exception:
+        Token.text = token_text
+        error = Exception("")
+        error.__cause__ = Exception(Stopped())
+        return error
+
+    assert sweep._plain_message(failure("cx")) == "line 5, column 1: syntax error at 'cx'"
+    assert sweep._plain_message(failure("<EOF>")) == "line 5, column 1: syntax error at the end of the text"
 
 
 def test_a_message_is_passed_on_without_anything_that_reads_like_a_path():
@@ -478,8 +655,10 @@ def test_a_message_is_passed_on_without_anything_that_reads_like_a_path():
     assert "\n" not in message and "unsupported binary operation '/' in a / b" in message
     assert len(sweep._plain_message(RuntimeError("x" * 5000))) < 320
     assert sweep._plain_message(RuntimeError("")) == "RuntimeError"
-    # the importer's "line,column:" with columns from 0 is spelled out
-    assert sweep._plain_message(RuntimeError("3,9: gate 'foo' is not defined.")).startswith("line 3, column 10: gate")
+    # a position at the start of a message, with columns counted from 0, is spelled out
+    assert sweep._plain_message(RuntimeError("3,9: some words")) == "line 3, column 10: some words"
+    assert sweep._plain_message(RuntimeError("L3:C9: some words")) == "line 3, column 10: some words"
+    assert sweep._plain_message(RuntimeError("some words, 3,9: in the middle")) == "some words, 3,9: in the middle"
 
 
 @needs_importer
@@ -604,17 +783,43 @@ def test_gate_definitions_are_counted_where_they_stand_and_where_they_are_called
         sweep.parse_circuit(nested_gates(13))
 
 
+def test_bits_that_are_in_no_register_get_one_of_their_own_next_to_other_registers():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Clbit, Qubit, ClassicalRegister
+
+    def registers(circuit):
+        return [(register.name, register.size) for register in circuit.cregs]
+
+    mixed = QuantumCircuit([Qubit(), Clbit()], ClassicalRegister(2, "a"), [Clbit()])
+    bits = list(mixed.clbits)
+    sweep._register_loose_bits(mixed)
+    # a result is cut to the registers' total size, so that has to be the number of classical bits
+    assert registers(mixed) == [("a", 2), ("loose", 2)]
+    assert list(mixed.clbits) == bits  # every bit keeps its place
+    assert list(mixed.cregs[1]) == [bits[0], bits[3]]
+
+    # the new register takes a name that is free
+    taken = QuantumCircuit([Clbit()], ClassicalRegister(1, "loose"), ClassicalRegister(1, "loose0"))
+    sweep._register_loose_bits(taken)
+    assert registers(taken) == [("loose", 1), ("loose0", 1), ("loose1", 1)]
+
+    # nothing is added when every bit is in a register, or when none is
+    for untouched in (QuantumCircuit(1, 2), QuantumCircuit([Qubit(), Clbit(), Clbit()])):
+        before = registers(untouched)
+        sweep._register_loose_bits(untouched)
+        assert registers(untouched) == before
+
+
 @needs_importer
-def test_bits_declared_one_at_a_time_next_to_a_register_get_a_register_of_their_own():
+def test_a_text_that_declares_bits_one_at_a_time_and_in_registers_gets_one_character_per_bit():
     text = (
         HEADER
         + "input float theta;\nqubit[3] q;\nbit[2] a;\nbit b;\nry(theta) q[0];\n"
         + "a[0] = measure q[0];\na[1] = measure q[1];\nb = measure q[2];\n"
     )
     circuit = sweep.parse_circuit(text)
-    # a result is cut to the registers' total size, so it must be the number of classical bits
     assert circuit.num_clbits == 3
-    assert [(register.name, register.size) for register in circuit.cregs] == [("a", 2), ("loose", 1)]
+    assert all(circuit.find_bit(bit).registers for bit in circuit.clbits)
     assert sum(register.size for register in circuit.cregs) == circuit.num_clbits
     # the bits themselves stay where they were declared: a[0], a[1], then b
     measured = {
@@ -623,27 +828,24 @@ def test_bits_declared_one_at_a_time_next_to_a_register_get_a_register_of_their_
         if instruction.operation.name == "measure"
     }
     assert measured == {0: 0, 1: 1, 2: 2}
-
-    # nothing is added when every bit is in a register, or when none is
-    assert [register.size for register in sweep.parse_circuit(RY).cregs] == [1]
-    single = sweep.parse_circuit(
-        HEADER + "input float theta;\nqubit q;\nbit c;\nbit d;\nry(theta) q;\nc = measure q;\n"
-    )
-    assert single.num_clbits == 2 and list(single.cregs) == []
+    # all in registers or none in a register: either way the registers add up to every bit, or to nothing
+    for other in (RY, HEADER + "input float theta;\nqubit q;\nbit c;\nbit d;\nry(theta) q;\nc = measure q;\n"):
+        read = sweep.parse_circuit(other)
+        assert sum(register.size for register in read.cregs) in (0, read.num_clbits)
 
 
 @needs_importer
 def test_a_text_is_parsed_once_and_every_caller_gets_its_own_circuit(monkeypatch):
-    import openqasm3
+    from openqasm3 import parser
 
     calls = []
-    parse = openqasm3.parse
+    parse = parser.parse
 
     def counting(source, *args, **kwargs):
         calls.append(source)
         return parse(source, *args, **kwargs)
 
-    monkeypatch.setattr(openqasm3, "parse", counting)
+    monkeypatch.setattr(parser, "parse", counting)
     text = RY + "// parsed once\n"
     first = sweep.parse_circuit(text)
     first.x(0)  # whatever a caller does to its copy
@@ -1022,10 +1224,10 @@ def test_run_binds_every_point_runs_them_and_collects_the_curve(handmade, record
     assert [row[1] for row in table["rows"]] == series["y"]
     assert [row[2] for row in table["rows"]] == [1000] * 9
 
-    # the circuit of the result is the first grid point, with its value in place
+    # the circuit of the result is the first grid point as it was run, with its value in place
     assert outputs["circuit"]["num_qubits"] == 1 and outputs["circuit"]["depth"] == 2
-    assert outputs["circuit"]["qasm3"].startswith("OPENQASM 3")
-    assert "ry(0) q[0];" in outputs["circuit"]["qasm3"] and "input" not in outputs["circuit"]["qasm3"]
+    assert outputs["circuit"] == circuit_value(engine.circuits[0])
+    assert angles_of(engine.circuits[0]) == [0.0]
 
     assert recorder.steps == [
         (1, "parse", "classical", "completed"),
@@ -1101,7 +1303,7 @@ def test_run_of_a_text(recorder):
     assert outputs["curve"]["series"][0]["y"] == [0.0, 0.0, 0.0]
     assert outputs["curve"]["series"][1]["y"] == pytest.approx([0.5, 0.25, 0.0], abs=1 / 500)
     assert len(outputs["table"]["rows"]) == 6
-    assert "ry(0) q[0];" in outputs["circuit"]["qasm3"] and "ry(0) q[1];" in outputs["circuit"]["qasm3"]
+    assert outputs["circuit"] == circuit_value(engine.circuits[0]) and angles_of(engine.circuits[0]) == [0.0, 0.0]
     assert [step[3] for step in recorder.steps] == ["completed"] * 4
     finished = {event[1]: event[3] for event in recorder.named("step_finished")}
     assert finished[1] == {"num_qubits": 2, "num_clbits": 2, "parameters": ["alpha", "beta"]}
@@ -1193,7 +1395,8 @@ def test_run_algorithm_of_a_text(prefect_harness, recorder):
     with fake_engine() as engine:
         for changes, words in [
             ({"circuit": RY + 'include "/etc/hostname";\n'}, 'the only file a circuit may include is "stdgates.inc"'),
-            ({"circuit": RY + "foo q[0];\n"}, "gate 'foo' is not defined"),
+            ({"circuit": RY + "foo q[0];\n"}, "the circuit is not valid OpenQASM 3: "),
+            ({"circuit": RY.replace("OPENQASM 3.0;", "OPENQASM 2.0;")}, "the circuit says it is OpenQASM 2.0"),
             ({"sweep": [{**THETA, "name": "phi"}]}, 'no input parameter named "phi"'),
             ({"observe": "10"}, "has 2 characters but the circuit has 1 classical bit"),
         ]:

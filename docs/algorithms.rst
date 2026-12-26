@@ -165,6 +165,8 @@ may have at most 8 values.
 
 The text is checked before it becomes a circuit:
 
+* it is OpenQASM 3: a version header, if there is one, says ``OPENQASM 3;``, ``3.0`` or ``3.1``. A
+  text without a header is read as OpenQASM 3;
 * the only file it may include is ``stdgates.inc``, and the word ``include`` may appear nowhere else,
   not even in a comment;
 * every ``input`` parameter is either swept or fixed, and every swept or fixed name is declared;
@@ -174,7 +176,8 @@ The text is checked before it becomes a circuit:
   Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
   loops are not supported, and ``pow`` applies to gates of at most 8 qubits.
 
-Reading OpenQASM 3 needs the ``qiskit-qasm3-import`` package, which the ``sim`` extra installs.
+Reading OpenQASM 3 needs the ``qiskit-qasm3-import`` and ``openqasm3`` packages. The ``sim`` extra
+installs both, at the versions the template is tested with.
 
 Running a template from Python
 ==============================

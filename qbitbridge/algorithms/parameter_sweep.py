@@ -12,9 +12,10 @@ bitstring is classical bit 0, the first classical bit the circuit declares, and
 measured bitstrings are written the same way.
 
 The circuit text comes from whoever starts the run, so it is held to a few rules
-before it becomes a circuit (see :func:`parse_circuit`): the only file it may
-include is ``stdgates.inc``, and its registers and the number of operations it
-comes to are bounded.
+before it becomes a circuit (see :func:`parse_circuit`): it is OpenQASM 3.0 or
+3.1, the only file it may include is ``stdgates.inc``, and its length, its
+registers and the number of operations it comes to are bounded. These rules are
+the template's own: they do not depend on what the parser at hand would accept.
 
 Everything here except ``run`` is pure and needs neither Prefect nor a
 simulator. Reading a circuit needs the ``qiskit_qasm3_import`` package.
@@ -60,6 +61,7 @@ __all__ = [
     "parse_circuit",
     "plan",
     "refuse_foreign_includes",
+    "refuse_other_versions",
     "run",
 ]
 
@@ -204,6 +206,7 @@ class ParameterSweepParams(pydantic.BaseModel):
         if len(value) > MAX_CIRCUIT_CHARS:
             raise ParamError(f"the circuit has {len(value)} characters; at most {MAX_CIRCUIT_CHARS} are supported")
         refuse_foreign_includes(value)
+        refuse_other_versions(value)
         return value
 
     @pydantic.field_validator("sweep", mode="before")
@@ -304,6 +307,60 @@ def refuse_foreign_includes(source: str) -> None:
             f'line {line} of the circuit: the only file a circuit may include is "stdgates.inc". '
             'Write that as: include "stdgates.inc"; and remove every other use of the word "include", '
             "also from comments and names"
+        )
+
+
+# the version header, once the white space and comments before it are passed
+_VERSION_HEADER = re.compile(r"OPENQASM[ \t\r\n]*(\d+(?:\.\d+)*)")
+
+# what the template reads, with the leading zeros of each part dropped
+_VERSIONS = (("3",), ("3", "0"), ("3", "1"))
+
+
+def _declared_version(source: str) -> str | None:
+    """The version a text declares in its ``OPENQASM <version>;`` header, as it is written there.
+
+    The header is the first thing in a text, after nothing but white space, ``//`` comments and
+    ``/* */`` comments, which are skipped here exactly as the language's lexer skips them. None is
+    returned for a text that does not start with one; an ``OPENQASM`` anywhere else is a syntax
+    error, which is the parser's to report.
+    """
+    position, end = 0, len(source)
+    while position < end:
+        if source[position] in " \t\r\n":
+            position += 1
+        elif source.startswith("//", position):
+            ends = [index for index in (source.find("\n", position), source.find("\r", position)) if index >= 0]
+            position = min(ends, default=end)
+        elif source.startswith("/*", position):
+            closed = source.find("*/", position + 2)
+            if closed < 0:
+                return None
+            position = closed + 2
+        else:
+            break
+    header = _VERSION_HEADER.match(source, position)
+    return None if header is None else header.group(1)
+
+
+def refuse_other_versions(source: str) -> None:
+    """Refuse a circuit text whose header says it is anything but OpenQASM 3.0 or 3.1.
+
+    ``OPENQASM 3;``, ``OPENQASM 3.0;`` and ``OPENQASM 3.1;`` are let through. A text without a header
+    is let through too, and read as OpenQASM 3. The decision is made here, on the text, so that it is
+    the same whichever version of the parser is installed: one of them reads a text headed
+    ``OPENQASM 2.0;`` as if the header were not there.
+
+    Raises:
+        ParamError: the header gives another version; the message says which.
+    """
+    declared = _declared_version(source)
+    if declared is None:
+        return
+    if tuple(part.lstrip("0") or "0" for part in declared.split(".")) not in _VERSIONS:
+        raise ParamError(
+            f"the circuit says it is OpenQASM {_short(declared, 20)}; only OpenQASM 3.0 and 3.1 can be read. "
+            "Write the circuit in OpenQASM 3 and start it with: OPENQASM 3.0;"
         )
 
 
@@ -525,18 +582,23 @@ def _register_loose_bits(circuit: QuantumCircuit) -> None:
 @functools.lru_cache(maxsize=4)
 def _parsed(source: str) -> QuantumCircuit:
     refuse_foreign_includes(source)
-    from qiskit.utils import optionals
+    refuse_other_versions(source)
     from qiskit.exceptions import QiskitError
 
-    # says which package to install when the importer is missing; that is not a fault of the circuit
-    optionals.HAS_QASM3_IMPORT.require_now("reading an OpenQASM 3 circuit")
-    import openqasm3
-    import qiskit_qasm3_import
+    try:
+        import qiskit_qasm3_import
+        from openqasm3 import parser
+    except ImportError as error:
+        # a matter of the installation, not of the circuit: it is not reported as a bad parameter
+        raise ImportError(
+            'reading an OpenQASM 3 circuit needs the "qiskit-qasm3-import" package and the parser of '
+            '"openqasm3"; the "sim" extra of QBitBridge installs both'
+        ) from error
 
-    understood = (openqasm3.parser.QASM3ParsingError, qiskit_qasm3_import.ConversionError, QiskitError)
+    understood = (parser.QASM3ParsingError, qiskit_qasm3_import.ConversionError, QiskitError)
     try:
         # The two halves of qiskit.qasm3.loads, taken apart so that the size can be checked in between.
-        program = openqasm3.parse(source)
+        program = parser.parse(source)
         _check_size(program)
         circuit = qiskit_qasm3_import.convert(program)
     except (ParamError, ImportError):
@@ -557,21 +619,22 @@ def _parsed(source: str) -> QuantumCircuit:
 def parse_circuit(source: str) -> QuantumCircuit:
     """Turn OpenQASM 3 source into a circuit, refusing a text that is not safe or not sensible to build.
 
-    In this order: :func:`refuse_foreign_includes` on the text; the text is parsed into a syntax tree;
-    the tree is checked for size (registers, operations, powers of wide gates) before anything is
-    allocated; the tree is converted to a circuit. Each input parameter the text declares, used or
-    not, is a parameter of the circuit. Classical bits declared one at a time next to registers are
-    put in a register of their own, so that every engine writes one character per classical bit.
+    In this order: :func:`refuse_foreign_includes` and :func:`refuse_other_versions` on the text; the
+    text is parsed into a syntax tree; the tree is checked for size (registers, operations, modified
+    gates) before anything is allocated; the tree is converted to a circuit. Each input parameter the
+    text declares, used or not, is a parameter of the circuit. Classical bits declared one at a time
+    next to registers are put in a register of their own, so that every engine writes one character
+    per classical bit.
 
-    Parsing is slow, seconds for a text of tens of thousands of characters, so the last few texts
-    are remembered: the plan and the run of the same parameters parse once. Each call returns its own
-    copy.
+    Parsing is slow, seconds for a long text, so the last few texts are remembered: the plan and the
+    run of the same parameters parse once. Each call returns its own copy.
 
     Raises:
-        ParamError: an include other than ``stdgates.inc``, a circuit that is too large, or a text
-            that is not valid OpenQASM 3. The message carries the parser's own, with the line and
-            column, and never a filesystem path.
-        ImportError: ``qiskit_qasm3_import`` is not installed; the message says how to install it.
+        ParamError: an include other than ``stdgates.inc``, a version other than 3.0 or 3.1, a
+            circuit that is too large, or a text that is not valid OpenQASM 3. For the last of
+            these the message carries the parser's own, with the line and column, and never a
+            filesystem path.
+        ImportError: the packages that read OpenQASM 3 are not installed; the message names them.
     """
     return _parsed(source).copy()
 
