@@ -5,10 +5,12 @@ import sys
 import json
 import types
 import pickle
+import logging
 from typing import ClassVar
 
 import pytest
 
+from qbitbridge.sim import engines  # noqa: F401 - the tests reach into its probe cache
 from qbitbridge.sim import (
     ENGINE_IDS,
     EngineInfo,
@@ -52,22 +54,81 @@ class BinaryNotFound(RuntimeError):
     pass
 
 
+class ProbeRunError(RuntimeError):
+    """Like ``qsimadv_aer.QsimadvRunError``: a code, and a message that names host paths."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(
+            f"qsimadv simulation failed (exit 4): {code}\ncommand: /somewhere/private/bin/qsimadv --engine gpu"
+        )
+        self.exit_code = 4
+        self.code = code
+        self.family = "gpu"
+        self.reason = "no usable GPU is visible to this process"
+        self.hint = ""
+
+
 @pytest.fixture
-def fake_qsimadv(monkeypatch):
-    """A stand-in ``qsimadv_aer`` module whose executable is 'found' in a GPU build directory."""
+def fake_qsimadv(monkeypatch, tmp_path):
+    """A stand-in ``qsimadv_aer`` module with an executable 'found' in a directory that says nothing.
+
+    Its simulator records every ``run`` in ``module.runs`` and fails on the devices listed in
+    ``module.failing`` (device -> exception), which is how a test decides what the probe will find.
+    """
+    binary = tmp_path / "private-install" / "run-qsimadv.sh"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\n")
+    runs: list = []
+    failing: dict = {}
+
+    class Result:
+        def __init__(self, shots):
+            self._shots = shots
+
+        def get_counts(self, experiment=None):
+            return {"00": self._shots}
+
+    class Job:
+        def __init__(self, shots):
+            self._shots = shots
+
+        def result(self):
+            return Result(self._shots)
 
     class Simulator(RecordingSimulator):
         instances: ClassVar[list] = []
+
+        def run(self, run_input, **run_options):
+            device = self.options.get("device", "CPU")
+            runs.append(
+                {"device": device, "options": dict(self.options), "run_options": run_options, "input": run_input}
+            )
+            if device in failing:
+                raise failing[device]
+            return Job(run_options.get("shots", 1024))
 
     module = types.SimpleNamespace(
         AerSimulator=Simulator,
         __version__="7.7.7",
         QsimadvBinaryNotFound=BinaryNotFound,
-        find_binary=lambda explicit=None: os.path.join(os.sep, "somewhere", "private", "build", "gpu", "qsimadv"),
+        find_binary=lambda explicit=None: str(binary),
+        binary=binary,
+        runs=runs,
+        failing=failing,
     )
     monkeypatch.setitem(sys.modules, "qsimadv_aer", module)
+    if not isinstance(sys.modules.get("qiskit_aer"), types.SimpleNamespace):
+        # no stand-in Aer was asked for: keep the real one out, so that no test here builds a simulator
+        monkeypatch.setitem(sys.modules, "qiskit_aer", None)
     monkeypatch.delenv("QBB_QSIMADV_DEVICES", raising=False)
-    return module
+    engines._QSIMADV_DEVICE_CACHE.clear()
+    yield module
+    engines._QSIMADV_DEVICE_CACHE.clear()
+
+
+def qsimadv_info():
+    """The probe's report for qsimadv, or None when the engine is not reported."""
+    return {info.id: info for info in probe_engines()}.get("qsimadv")
 
 
 def test_engine_ids():
@@ -224,6 +285,7 @@ def test_probe_reports_aer_from_the_simulator_itself(fake_aer, monkeypatch):
 
 
 def test_probe_reports_qsimadv_only_with_package_and_binary(fake_aer, fake_qsimadv):
+    pytest.importorskip("qiskit")
     infos = {info.id: info for info in probe_engines()}
     assert list(infos) == ["aer", "qsimadv"]
     qsimadv = infos["qsimadv"]
@@ -239,23 +301,169 @@ def test_probe_reports_qsimadv_only_with_package_and_binary(fake_aer, fake_qsima
     assert [info.id for info in probe_engines()] == ["aer"]
 
 
-def test_probe_never_returns_a_filesystem_path(fake_aer, fake_qsimadv):
-    report = json.dumps([info.to_dict() for info in probe_engines()])
-    assert "somewhere" not in report and "private" not in report and os.sep + "build" not in report
+def test_probe_proves_each_device_with_a_small_run_through_the_bridge(fake_qsimadv):
+    pytest.importorskip("qiskit")
+    assert qsimadv_info().devices == ("CPU", "GPU")
+
+    assert [run["device"] for run in fake_qsimadv.runs] == ["CPU", "GPU"]
+    for run in fake_qsimadv.runs:
+        circuit = run["input"]
+        assert circuit.num_qubits <= 2 and circuit.count_ops()["measure"] == circuit.num_qubits
+        assert 1 <= run["run_options"]["shots"] <= 100
+        assert 0 < run["options"]["timeout"] <= 60
+        assert run["options"]["binary"] == str(fake_qsimadv.binary)
 
 
-def test_probe_qsimadv_cpu_build_reports_cpu_only(fake_aer, fake_qsimadv):
-    fake_qsimadv.find_binary = lambda explicit=None: os.path.join(os.sep, "opt", "build", "cpu", "qsimadv")
-    qsimadv = {info.id: info for info in probe_engines()}["qsimadv"]
-    assert qsimadv.devices == ("CPU",)
-    assert qsimadv.default_precision == {"CPU": "double"}
+def test_probe_lists_only_the_devices_whose_run_succeeded(fake_qsimadv):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    info = qsimadv_info()
+    assert info.devices == ("CPU",)
+    assert info.default_precision == {"CPU": "double"}
+
+    engines._QSIMADV_DEVICE_CACHE.clear()
+    fake_qsimadv.failing.clear()
+    fake_qsimadv.failing["CPU"] = ProbeRunError("E_ENGINE_UNAVAILABLE")
+    info = qsimadv_info()
+    assert info.devices == ("GPU",)
+    assert info.default_precision == {"GPU": "single"}
 
 
-def test_probe_qsimadv_devices_can_be_declared(fake_aer, fake_qsimadv, monkeypatch):
-    fake_qsimadv.find_binary = lambda explicit=None: os.path.join(os.sep, "usr", "bin", "qsimadv")
+def test_probe_leaves_qsimadv_out_when_no_device_runs(fake_aer, fake_qsimadv):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["CPU"] = ProbeRunError("E_INTERNAL")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    assert [info.id for info in probe_engines()] == ["aer"]
+    assert len(fake_qsimadv.runs) == 2
+
+
+def test_probe_counts_a_run_without_counts_as_a_failure(fake_qsimadv):
+    pytest.importorskip("qiskit")
+
+    class Empty:
+        def result(self):
+            return self
+
+        def get_counts(self, experiment=None):
+            return {}
+
+    fake_qsimadv.AerSimulator.run = lambda self, run_input, **run_options: Empty()
+    assert qsimadv_info() is None
+
+
+def test_declared_devices_win_and_nothing_is_run(fake_qsimadv, monkeypatch):
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
     monkeypatch.setenv("QBB_QSIMADV_DEVICES", "gpu, cpu")
-    qsimadv = {info.id: info for info in probe_engines()}["qsimadv"]
-    assert qsimadv.devices == ("CPU", "GPU")
+    info = qsimadv_info()
+    assert info.devices == ("CPU", "GPU")
+    assert info.default_precision == {"CPU": "double", "GPU": "single"}
+    monkeypatch.setenv("QBB_QSIMADV_DEVICES", "GPU")
+    assert qsimadv_info().devices == ("GPU",)
+    assert fake_qsimadv.runs == []
+
+
+def test_a_declaration_that_names_no_device_is_ignored(fake_qsimadv, monkeypatch):
+    pytest.importorskip("qiskit")
+    monkeypatch.setenv("QBB_QSIMADV_DEVICES", "TPU")
+    assert qsimadv_info().devices == ("CPU", "GPU")
+    assert len(fake_qsimadv.runs) == 2
+
+
+def test_no_executable_means_no_run_is_attempted(fake_qsimadv):
+    def not_found(explicit=None):
+        raise BinaryNotFound("could not find 'qsimadv'. Searched: /somewhere/private/build/cpu")
+
+    fake_qsimadv.find_binary = not_found
+    assert qsimadv_info() is None
+    assert fake_qsimadv.runs == [] and fake_qsimadv.AerSimulator.instances == []
+
+
+def test_the_probe_outcome_is_cached_for_the_process(fake_qsimadv):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    first = qsimadv_info()
+    assert len(fake_qsimadv.runs) == 2
+
+    fake_qsimadv.failing.clear()  # the GPU would work now, but the executable has not changed
+    for _ in range(3):
+        assert qsimadv_info() == first
+    assert len(fake_qsimadv.runs) == 2
+
+
+def test_a_failed_outcome_is_cached_too(fake_qsimadv):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["CPU"] = ProbeRunError("E_INTERNAL")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    assert qsimadv_info() is None
+    assert qsimadv_info() is None
+    assert len(fake_qsimadv.runs) == 2
+
+
+def test_the_cache_is_dropped_when_the_executable_changes(fake_qsimadv):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    assert qsimadv_info().devices == ("CPU",)
+
+    # a rebuilt executable: same path, newer modification time
+    fake_qsimadv.failing.clear()
+    stat = fake_qsimadv.binary.stat()
+    os.utime(fake_qsimadv.binary, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    assert qsimadv_info().devices == ("CPU", "GPU")
+    assert len(fake_qsimadv.runs) == 4
+
+
+def test_the_cache_is_keyed_by_the_resolved_executable(fake_qsimadv, tmp_path):
+    pytest.importorskip("qiskit")
+    assert qsimadv_info().devices == ("CPU", "GPU")
+
+    link = tmp_path / "qsimadv-link"
+    link.symlink_to(fake_qsimadv.binary)
+    fake_qsimadv.find_binary = lambda explicit=None: str(link)
+    assert qsimadv_info().devices == ("CPU", "GPU")
+    assert len(fake_qsimadv.runs) == 2  # the link resolves to the executable already proven
+
+    other = tmp_path / "another-qsimadv"
+    other.write_text("#!/bin/sh\n")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    fake_qsimadv.find_binary = lambda explicit=None: str(other)
+    assert qsimadv_info().devices == ("CPU",)
+    assert len(fake_qsimadv.runs) == 4
+
+
+def test_a_failed_device_probe_logs_one_debug_line_with_the_error_code(fake_aer, fake_qsimadv, caplog):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["GPU"] = ProbeRunError("E_GPU_NO_DEVICE")
+    with caplog.at_level(logging.DEBUG, logger="qbitbridge.sim.engines"):
+        assert qsimadv_info().devices == ("CPU",)
+    records = [record for record in caplog.records if record.name == "qbitbridge.sim.engines"]
+    assert [record.levelno for record in records] == [logging.DEBUG]
+    assert "E_GPU_NO_DEVICE" in records[0].getMessage() and "GPU" in records[0].getMessage()
+
+
+def test_the_probe_never_logs_a_path(fake_aer, fake_qsimadv, caplog):
+    pytest.importorskip("qiskit")
+    fake_qsimadv.failing["CPU"] = ProbeRunError("E_INTERNAL")
+    fake_qsimadv.failing["GPU"] = OSError(f"cannot execute {fake_qsimadv.binary}")
+    with caplog.at_level(logging.DEBUG, logger="qbitbridge.sim.engines"):
+        probe_engines()
+
+        def broken(**options):
+            raise RuntimeError(f"cannot load {fake_qsimadv.binary}")
+
+        fake_aer.AerSimulator = broken
+        probe_engines()
+    assert caplog.records
+    for record in caplog.records:
+        text = record.getMessage()
+        assert str(fake_qsimadv.binary) not in text and "private" not in text and os.sep not in text
+    assert all(record.exc_info is None for record in caplog.records if record.levelno >= logging.INFO)
+
+
+def test_probe_never_returns_a_filesystem_path(fake_aer, fake_qsimadv):
+    pytest.importorskip("qiskit")
+    report = json.dumps([info.to_dict() for info in probe_engines()])
+    assert "qsimadv" in report
+    assert str(fake_qsimadv.binary) not in report and "private" not in report and os.sep not in report
 
 
 def test_probe_skips_an_engine_whose_probe_breaks(fake_aer, monkeypatch):
@@ -324,3 +532,6 @@ def test_real_engine_is_probed_and_builds(sim_spec):
 
     backend = make_backend(sim_spec)
     assert callable(backend.run)
+
+    # asking again gives the same answer (for qsimadv, from the cache: the devices are proven once)
+    assert {again.id: again for again in probe_engines()}[sim_spec.engine] == info
