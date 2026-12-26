@@ -37,6 +37,14 @@ The templates that ship with QBitBridge are:
      - search
      - Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
        success probability with the ideal curve.
+   * - ``qpe``
+     - phase
+     - Estimates the phase of a phase gate; runs one size of counting register or a range of them and
+       shows the error shrinking as counting qubits are added.
+   * - ``parameter-sweep``
+     - sweep
+     - Runs a circuit of your own, written in OpenQASM 3, over a grid of values of one or two of its
+       parameters and plots the probability of one measured bitstring.
 
 .. note::
 
@@ -57,6 +65,8 @@ Running a template from the command line
    python -m qbitbridge.algorithms run grover \
        --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
        --shots 2000 --seed 7 --out grover.json
+   python -m qbitbridge.algorithms run qpe --params '{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'
+   python -m qbitbridge.algorithms run parameter-sweep --params @sweep.json --shots 2000
 
 ``run`` prints each step as it happens on standard error and writes one JSON object, to the file
 named by ``--out`` or to standard output:
@@ -127,6 +137,47 @@ a task on a Dask worker started through Slurm or PBS:
 The workers must be able to reach the Prefect server, so a cluster run requires ``PREFECT_API_URL``;
 the temporary server of a local run is not reachable from other nodes. The workers also need the
 same Python environment as the command: QBitBridge, Qiskit and the engine.
+
+Sweeping a circuit of your own
+------------------------------
+
+``parameter-sweep`` takes its circuit as OpenQASM 3 text, so its parameters are easiest to keep in a
+file. The circuit names its free parameters with ``input float``; one or two of them are swept, and
+any others are given a value in ``fixed``:
+
+.. code-block:: json
+
+   {
+     "circuit": "OPENQASM 3.0;\ninclude \"stdgates.inc\";\ninput float theta;\ninput float phi;\nqubit[2] q;\nbit[2] c;\nry(theta) q[0];\nry(phi) q[1];\nc[0] = measure q[0];\nc[1] = measure q[1];\n",
+     "sweep": [{"name": "theta", "start": 0, "stop": 3.141592653589793, "points": 9}],
+     "fixed": {"phi": 0.5},
+     "observe": "01"
+   }
+
+.. code-block:: bash
+
+   python -m qbitbridge.algorithms run parameter-sweep --params @sweep.json --shots 2000
+
+``observe`` is the measured bitstring whose probability is reported, with one character per classical
+bit of the circuit and classical bit 0 on the right. With one swept parameter the result is one curve;
+with two, every combination is run and there is one curve per value of the second parameter, which
+may have at most 8 values.
+
+The text is checked before it becomes a circuit:
+
+* it is OpenQASM 3: a version header, if there is one, says ``OPENQASM 3;``, ``3.0`` or ``3.1``. A
+  text without a header is read as OpenQASM 3;
+* the only file it may include is ``stdgates.inc``, and the word ``include`` may appear nowhere else,
+  not even in a comment;
+* every ``input`` parameter is either swept or fixed, and every swept or fixed name is declared;
+* it measures at least one qubit into a classical bit;
+* it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
+  at most 20 000 operations once its gate definitions are expanded and its ``for`` loops unrolled.
+  Register sizes, loop ranges and numbers of controls are written as plain whole numbers, ``while``
+  loops are not supported, and ``pow`` applies to gates of at most 8 qubits.
+
+Reading OpenQASM 3 needs the ``qiskit-qasm3-import`` and ``openqasm3`` packages. The ``sim`` extra
+installs both, at the versions the template is tested with.
 
 Running a template from Python
 ==============================
