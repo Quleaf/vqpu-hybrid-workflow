@@ -105,6 +105,8 @@ indent-width = 4
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A plain "pytest" never simulates: select the simulator tests explicitly with "-m sim".
+addopts = ["-m", "not sim and not slow"]
 markers = [
     "sim: executes circuits on a real simulator engine (run on a cluster with scripts/run_sim_tests.sh)",
     "slow: takes long or starts extra processes, such as a local Dask cluster",
