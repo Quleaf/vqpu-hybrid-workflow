@@ -22,19 +22,20 @@ if TYPE_CHECKING:  # pragma: no cover
     from .context import FlowContext
 
 __all__ = [
-    "OUTPUT_TYPES",
     "CATEGORIES",
-    "OutputSpec",
-    "Limits",
+    "OUTPUT_TYPES",
     "AlgorithmSpec",
-    "RunPlan",
-    "ParamError",
     "LimitExceeded",
-    "RunCancelled",
+    "Limits",
     "OutputError",
+    "OutputSpec",
+    "ParamError",
+    "RunCancelled",
+    "RunPlan",
+    "check_plan",
+    "describe_validation_error",
     "validate_output",
     "validate_params",
-    "check_plan",
 ]
 
 OUTPUT_TYPES: tuple[str, ...] = ("counts", "series", "table", "scalar", "text", "circuit")
@@ -157,14 +158,14 @@ class AlgorithmSpec:
 # --- parameters and plans ------------------------------------------------------------------------
 
 
-def _describe_validation_error(error: pydantic.ValidationError) -> str:
+def describe_validation_error(error: pydantic.ValidationError) -> str:
+    """One readable line for a pydantic validation error: ``field: what is wrong; field: ...``."""
     problems = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
         where = ".".join(str(part) for part in item.get("loc", ()))
         message = str(item.get("msg", "is not valid"))
         for prefix in ("Value error, ", "Assertion failed, "):
-            if message.startswith(prefix):
-                message = message[len(prefix) :]
+            message = message.removeprefix(prefix)
         problems.append(f"{where}: {message}" if where else message)
     return "; ".join(problems) or "the parameters are not valid"
 
@@ -183,7 +184,7 @@ def validate_params(spec: AlgorithmSpec, params: Any) -> pydantic.BaseModel:
     try:
         return spec.params_model.model_validate(dict(params))
     except pydantic.ValidationError as error:
-        raise ParamError(_describe_validation_error(error)) from error
+        raise ParamError(describe_validation_error(error)) from error
 
 
 def check_plan(plan: RunPlan, limits: Limits) -> None:

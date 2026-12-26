@@ -28,7 +28,7 @@ from qbitbridge.algorithms.context import (
 )
 
 qiskit = pytest.importorskip("qiskit")
-from qiskit import QuantumCircuit  # noqa: E402
+from qiskit import QuantumCircuit
 
 
 def named_circuit(name: str) -> QuantumCircuit:
@@ -169,9 +169,8 @@ def test_update_merges_detail_and_reports_all_of_it(recorder):
 def test_a_failing_step_is_reported_failed_and_the_error_re_raised(recorder):
     ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
     boom = RuntimeError("the oracle is empty")
-    with pytest.raises(RuntimeError) as caught:
-        with ctx.step("build", "Build"):
-            raise boom
+    with pytest.raises(RuntimeError) as caught, ctx.step("build", "Build"):
+        raise boom
     assert caught.value is boom
     (finished,) = recorder.named("step_finished")
     assert finished[1:3] == (1, "failed")
@@ -184,10 +183,9 @@ def test_a_failing_step_is_reported_failed_and_the_error_re_raised(recorder):
 def test_cancellation_inside_a_step_is_reported_cancelled(recorder):
     switch = Switch()
     ctx = FlowContext(BackendSpec(), 100, reporter=recorder, is_cancelled=switch)
-    with pytest.raises(RunCancelled):
-        with ctx.step("run", "Run", kind="circuits"):
-            switch.on = True
-            ctx.check_cancelled()
+    with pytest.raises(RunCancelled), ctx.step("run", "Run", kind="circuits"):
+        switch.on = True
+        ctx.check_cancelled()
     assert recorder.steps == [(1, "run", "circuits", "cancelled")]
     assert "error" not in recorder.named("step_finished")[0][3]
 
@@ -197,9 +195,8 @@ def test_a_cancelled_run_does_not_start_another_step(recorder):
     switch.on = True
     ctx = FlowContext(BackendSpec(), 100, reporter=recorder, is_cancelled=switch)
     entered = []
-    with pytest.raises(RunCancelled):
-        with ctx.step("build", "Build"):
-            entered.append(True)
+    with pytest.raises(RunCancelled), ctx.step("build", "Build"):
+        entered.append(True)
     assert not entered and recorder.events == []
 
 
@@ -339,9 +336,8 @@ def test_cancellation_before_submitting_runs_nothing():
     switch = Switch()
     switch.on = True
     ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch)
-    with fake_engine() as engine:
-        with pytest.raises(RunCancelled):
-            ctx.execute(circuits(3))
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        ctx.execute(circuits(3))
     assert engine.calls == [] and ctx.usage["circuits"] == 0
 
 
@@ -367,9 +363,8 @@ def test_execute_stops_when_the_run_budget_is_spent():
     ctx = FlowContext(BackendSpec(), shots=10)
     ctx._bind(limits(max_run_seconds=0), ())
     time.sleep(0.01)
-    with fake_engine() as engine:
-        with pytest.raises(LimitExceeded, match="budget"):
-            ctx.execute(circuits(1))
+    with fake_engine() as engine, pytest.raises(LimitExceeded, match="budget"):
+        ctx.execute(circuits(1))
     assert engine.calls == []
 
 
@@ -378,17 +373,15 @@ def test_engine_errors_come_through_execute():
         raise MemoryError("out of memory")
 
     ctx = FlowContext(BackendSpec(), shots=10)
-    with fake_engine(explode):
-        with pytest.raises(EngineRunError, match="out of memory"):
-            ctx.execute(circuits(2))
+    with fake_engine(explode), pytest.raises(EngineRunError, match="out of memory"):
+        ctx.execute(circuits(2))
     assert ctx.usage["circuits"] == 0
 
 
 def test_execute_reports_progress_on_the_open_circuits_step(recorder):
     ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
-    with fake_engine(name_as_counts):
-        with ctx.step("run", "Run", kind="circuits"):
-            ctx.execute(circuits(3))
+    with fake_engine(name_as_counts), ctx.step("run", "Run", kind="circuits"):
+        ctx.execute(circuits(3))
     progress = [event[2] for event in recorder.named("step_updated")]
     assert progress == [
         {"circuits_total": 3, "circuits_done": 1},
@@ -400,9 +393,8 @@ def test_execute_reports_progress_on_the_open_circuits_step(recorder):
 
 def test_execute_leaves_a_classical_step_alone(recorder):
     ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
-    with fake_engine(name_as_counts):
-        with ctx.step("mixed", "Mixed"):
-            ctx.execute(circuits(2))
+    with fake_engine(name_as_counts), ctx.step("mixed", "Mixed"):
+        ctx.execute(circuits(2))
     assert recorder.named("step_updated") == []
 
 
@@ -490,9 +482,8 @@ def test_flow_cancellation_before_submitting(prefect_harness):
     switch = Switch()
     switch.on = True
     ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch, limits=limits(max_parallel=2))
-    with fake_engine() as engine:
-        with pytest.raises(RunCancelled):
-            run_in_flow(lambda: ctx.execute(circuits(4)))
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        run_in_flow(lambda: ctx.execute(circuits(4)))
     assert engine.calls == []
 
 
@@ -530,9 +521,8 @@ def test_flow_cancellation_while_a_batch_is_running_does_not_wait_for_it(prefect
         finally:
             release.set()  # let the stuck batch go, whatever happened
 
-    with fake_engine(blocked) as engine:
-        with pytest.raises(RunCancelled):
-            run_in_flow(body)
+    with fake_engine(blocked) as engine, pytest.raises(RunCancelled):
+        run_in_flow(body)
     # execute gave up while the batch was still held, long before its 30 s would have run out
     assert noticed_after and noticed_after[0] < 15
     assert len(engine.calls) == 1
@@ -642,7 +632,7 @@ def in_thread(function):
     def target():
         try:
             box["result"] = function()
-        except BaseException as error:  # noqa: BLE001 - the test inspects whatever was raised
+        except BaseException as error:
             box["error"] = error
 
     thread = threading.Thread(target=target, daemon=True)
@@ -762,13 +752,11 @@ def test_after_cancel_in_flight_the_run_is_cancelled():
     ctx.cancel_in_flight()
     with pytest.raises(RunCancelled):
         ctx.check_cancelled()
-    with fake_engine() as engine:
-        with pytest.raises(RunCancelled):
-            ctx.execute(circuits(1))
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        ctx.execute(circuits(1))
     assert engine.calls == []
-    with pytest.raises(RunCancelled):
-        with ctx.step("build", "Build"):
-            pass
+    with pytest.raises(RunCancelled), ctx.step("build", "Build"):
+        pass
 
 
 def test_cancel_in_flight_never_raises():
@@ -869,7 +857,7 @@ def test_keys_can_be_read_from_another_thread_while_execute_runs():
         while not stop.is_set():
             try:
                 assert isinstance(ctx.in_flight_keys(), list)
-            except BaseException as error:  # noqa: BLE001
+            except BaseException as error:
                 problems.append(error)
                 return
 

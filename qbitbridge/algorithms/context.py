@@ -46,11 +46,11 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = [
     "STEP_KINDS",
     "STEP_STATUSES",
-    "Reporter",
-    "NullReporter",
-    "LoggingReporter",
-    "StepHandle",
     "FlowContext",
+    "LoggingReporter",
+    "NullReporter",
+    "Reporter",
+    "StepHandle",
 ]
 
 logger = logging.getLogger("qbitbridge.algorithms")

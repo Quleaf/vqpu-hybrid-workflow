@@ -39,18 +39,18 @@ class EchoParams(pydantic.BaseModel):
 
 
 def make_spec(**changes) -> AlgorithmSpec:
-    values = dict(
-        id="echo",
-        version="1.0.0",
-        title="Echo",
-        summary="Returns its parameters.",
-        category="oracle",
-        params_model=EchoParams,
-        outputs=(OutputSpec("answer", "Answer", "text", "What was asked."),),
-        limits=LIMITS,
-        run=lambda params, ctx: {"answer": {"text": params.label}},
-        plan=lambda params: RunPlan(num_qubits=params.width, num_circuits=1, iterations=0),
-    )
+    values = {
+        "id": "echo",
+        "version": "1.0.0",
+        "title": "Echo",
+        "summary": "Returns its parameters.",
+        "category": "oracle",
+        "params_model": EchoParams,
+        "outputs": (OutputSpec("answer", "Answer", "text", "What was asked."),),
+        "limits": LIMITS,
+        "run": lambda params, ctx: {"answer": {"text": params.label}},
+        "plan": lambda params: RunPlan(num_qubits=params.width, num_circuits=1, iterations=0),
+    }
     values.update(changes)
     return AlgorithmSpec(**values)
 
@@ -63,7 +63,9 @@ def test_output_types():
 
 
 def test_dataclass_fields_match_the_contract():
-    names = lambda cls: [f.name for f in dataclasses.fields(cls)]  # noqa: E731
+    def names(cls):
+        return [f.name for f in dataclasses.fields(cls)]
+
     assert names(OutputSpec) == ["key", "title", "type", "description"]
     assert names(Limits) == ["max_qubits", "max_circuits", "max_iterations", "max_parallel", "max_run_seconds"]
     assert names(RunPlan) == ["num_qubits", "num_circuits", "iterations"]
