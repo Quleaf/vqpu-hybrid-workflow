@@ -1,0 +1,872 @@
+"""FlowContext: step reporting, cancellation, and executing circuits in bounded parallel batches.
+
+The engine is the stand-in from ``qbitbridge.sim.testing``; nothing is simulated.
+"""
+
+import time
+import logging
+import threading
+import dataclasses
+
+import pytest
+
+from qbitbridge.sim import BackendSpec, EngineRunError
+from qbitbridge.sim.testing import fake_engine
+from qbitbridge.algorithms.base import (
+    Limits,
+    OutputSpec,
+    OutputError,
+    RunCancelled,
+    LimitExceeded,
+)
+from qbitbridge.algorithms.context import (
+    Reporter,
+    StepHandle,
+    FlowContext,
+    NullReporter,
+    LoggingReporter,
+)
+
+qiskit = pytest.importorskip("qiskit")
+from qiskit import QuantumCircuit
+
+
+def named_circuit(name: str) -> QuantumCircuit:
+    circuit = QuantumCircuit(1, 1, name=name)
+    circuit.measure(0, 0)
+    return circuit
+
+
+def circuits(how_many: int) -> list[QuantumCircuit]:
+    return [named_circuit(f"c{index}") for index in range(how_many)]
+
+
+def name_as_counts(circuit, shots, seed):
+    """The stand-in 'measures' the circuit's position, so order mix-ups show."""
+    return {format(int(circuit.name[1:]), "04b"): shots}
+
+
+def limits(max_parallel: int = 1, max_circuits: int = 100, max_run_seconds: int = 600) -> Limits:
+    return Limits(
+        max_qubits=8,
+        max_circuits=max_circuits,
+        max_iterations=0,
+        max_parallel=max_parallel,
+        max_run_seconds=max_run_seconds,
+    )
+
+
+class Switch:
+    """A cancellation flag that can be flipped, or that flips itself after a number of engine calls."""
+
+    def __init__(self, engine=None, after_calls: int | None = None) -> None:
+        self.on = False
+        self.engine = engine
+        self.after_calls = after_calls
+
+    def __call__(self) -> bool:
+        if self.after_calls is not None and self.engine is not None:
+            return len(self.engine.calls) >= self.after_calls
+        return self.on
+
+
+# --- construction --------------------------------------------------------------------------------
+
+
+def test_defaults_match_the_contract():
+    ctx = FlowContext(backend=BackendSpec(), shots=100)
+    assert isinstance(ctx.reporter, NullReporter)
+    assert ctx.is_cancelled() is False
+    assert ctx.limits is None
+    assert ctx.usage == {"circuits": 0, "shots": 0, "engine_seconds": 0.0}
+    assert ctx.flow_run_id is None
+    assert [f.name for f in dataclasses.fields(FlowContext) if f.init] == [
+        "backend",
+        "shots",
+        "reporter",
+        "is_cancelled",
+        "limits",
+        "usage",
+    ]
+
+
+def test_usage_is_not_shared_between_contexts():
+    first, second = FlowContext(BackendSpec(), 1), FlowContext(BackendSpec(), 1)
+    assert first.usage is not second.usage
+
+
+def test_reporters_satisfy_the_protocol(recorder):
+    assert isinstance(NullReporter(), Reporter)
+    assert isinstance(LoggingReporter(), Reporter)
+    assert isinstance(recorder, Reporter)
+
+
+def test_null_reporter_ignores_everything():
+    reporter = NullReporter()
+    assert reporter.step_started(1, "build", "Build", "classical", {}) is None
+    assert reporter.step_updated(1, {}) is None
+    assert reporter.step_finished(1, "completed", {}, 0.1) is None
+    assert reporter.output("counts", {}) is None
+
+
+def test_logging_reporter_logs_each_call(caplog):
+    reporter = LoggingReporter()
+    with caplog.at_level(logging.INFO, logger="qbitbridge.algorithms"):
+        reporter.step_started(1, "build", "Build the circuit", "classical", {"qubits": 3})
+        reporter.step_updated(1, {"qubits": 3, "done": 1})
+        reporter.step_finished(1, "completed", {"qubits": 3}, 0.25)
+        reporter.output("counts", {"counts": {"0": 1}, "shots": 1})
+    text = caplog.text
+    assert len(caplog.records) == 4
+    assert "Build the circuit" in text and "build" in text
+    assert "completed" in text and "0.25" in text
+    assert "counts" in text
+
+
+# --- steps ---------------------------------------------------------------------------------------
+
+
+def test_steps_are_numbered_from_one_and_reported(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    with ctx.step("build", "Build the circuit", qubits=3) as first:
+        assert isinstance(first, StepHandle) and first.seq == 1
+    with ctx.step("run", "Run it", kind="circuits") as second:
+        assert second.seq == 2
+
+    started = recorder.named("step_started")
+    assert started == [
+        ("step_started", 1, "build", "Build the circuit", "classical", {"qubits": 3}),
+        ("step_started", 2, "run", "Run it", "circuits", {}),
+    ]
+    finished = recorder.named("step_finished")
+    assert [(event[1], event[2], event[3]) for event in finished] == [
+        (1, "completed", {"qubits": 3}),
+        (2, "completed", {}),
+    ]
+    assert all(event[4] >= 0.0 for event in finished)
+    # each step finishes before the next one starts
+    assert [event[0] for event in recorder.events] == ["step_started", "step_finished"] * 2
+
+
+def test_step_seconds_measure_the_body(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    with ctx.step("wait", "Wait"):
+        time.sleep(0.05)
+    assert 0.04 <= recorder.named("step_finished")[0][4] < 5.0
+
+
+def test_update_merges_detail_and_reports_all_of_it(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    with ctx.step("optimise", "Optimise", iteration=0) as step:
+        step.update(iteration=1, cost=-0.5)
+        step.update(cost=-0.75)
+    assert recorder.named("step_updated") == [
+        ("step_updated", 1, {"iteration": 1, "cost": -0.5}),
+        ("step_updated", 1, {"iteration": 1, "cost": -0.75}),
+    ]
+    assert recorder.named("step_finished")[0][3] == {"iteration": 1, "cost": -0.75}
+
+
+def test_a_failing_step_is_reported_failed_and_the_error_re_raised(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    boom = RuntimeError("the oracle is empty")
+    with pytest.raises(RuntimeError) as caught, ctx.step("build", "Build"):
+        raise boom
+    assert caught.value is boom
+    (finished,) = recorder.named("step_finished")
+    assert finished[1:3] == (1, "failed")
+    assert "the oracle is empty" in finished[3]["error"]
+    # the next step still gets the next number
+    with ctx.step("again", "Again") as step:
+        assert step.seq == 2
+
+
+def test_cancellation_inside_a_step_is_reported_cancelled(recorder):
+    switch = Switch()
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder, is_cancelled=switch)
+    with pytest.raises(RunCancelled), ctx.step("run", "Run", kind="circuits"):
+        switch.on = True
+        ctx.check_cancelled()
+    assert recorder.steps == [(1, "run", "circuits", "cancelled")]
+    assert "error" not in recorder.named("step_finished")[0][3]
+
+
+def test_a_cancelled_run_does_not_start_another_step(recorder):
+    switch = Switch()
+    switch.on = True
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder, is_cancelled=switch)
+    entered = []
+    with pytest.raises(RunCancelled), ctx.step("build", "Build"):
+        entered.append(True)
+    assert not entered and recorder.events == []
+
+
+def test_check_cancelled():
+    switch = Switch()
+    ctx = FlowContext(BackendSpec(), 100, is_cancelled=switch)
+    ctx.check_cancelled()
+    switch.on = True
+    with pytest.raises(RunCancelled):
+        ctx.check_cancelled()
+
+
+def test_unknown_step_kind_is_refused(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    with pytest.raises(ValueError, match="kind"):
+        with ctx.step("x", "X", kind="quantum"):
+            pass
+    assert recorder.events == []
+
+
+def test_a_broken_reporter_does_not_break_the_run(caplog):
+    class Broken:
+        def step_started(self, *args):
+            raise ConnectionError("server unreachable")
+
+        step_updated = step_finished = output = step_started
+
+    ctx = FlowContext(BackendSpec(), 100, reporter=Broken())
+    with caplog.at_level(logging.WARNING, logger="qbitbridge.algorithms"):
+        with ctx.step("build", "Build") as step:
+            step.update(done=1)
+        ctx.output("anything", {"text": "x"})
+    assert "server unreachable" in caplog.text
+
+
+def test_output_goes_to_the_reporter(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    ctx.output("note", {"text": "first"})
+    ctx.output("note", {"text": "second"})
+    assert recorder.outputs == {"note": {"text": "second"}}
+
+
+def test_output_is_validated_once_the_context_knows_the_declared_outputs(recorder):
+    ctx = FlowContext(BackendSpec(), 100, reporter=recorder)
+    ctx._bind(limits(), (OutputSpec("note", "Note", "text"),))
+    ctx.output("note", {"text": "fine"})
+    with pytest.raises(OutputError, match="note"):
+        ctx.output("note", {"text": 5})
+    with pytest.raises(OutputError, match="undeclared"):
+        ctx.output("other", {"text": "x"})
+    assert recorder.outputs == {"note": {"text": "fine"}}
+
+
+# --- execute, without a flow: batches run one after another in this thread ---------------------------
+
+
+def test_execute_returns_counts_in_input_order():
+    ctx = FlowContext(BackendSpec(), shots=30)
+    with fake_engine(name_as_counts) as engine:
+        counts = ctx.execute(circuits(5))
+    assert counts == [{format(index, "04b"): 30} for index in range(5)]
+    assert [circuit.name for circuit in engine.circuits] == [f"c{index}" for index in range(5)]
+
+
+def test_execute_accounts_for_what_it_ran():
+    ctx = FlowContext(BackendSpec(), shots=30)
+    with fake_engine(name_as_counts, delay=0.01):
+        ctx.execute(circuits(3))
+        assert ctx.usage["circuits"] == 3 and ctx.usage["shots"] == 90
+        assert ctx.usage["engine_seconds"] >= 0.03
+        ctx.execute(circuits(2), shots=5)
+    assert ctx.usage["circuits"] == 5 and ctx.usage["shots"] == 100
+    assert isinstance(ctx.usage["engine_seconds"], float)
+
+
+def test_execute_uses_the_context_shots_unless_told_otherwise():
+    ctx = FlowContext(BackendSpec(), shots=30)
+    with fake_engine(name_as_counts) as engine:
+        ctx.execute(circuits(1))
+        ctx.execute(circuits(1), shots=7)
+    assert [call.shots for call in engine.calls] == [30, 7]
+
+
+def test_execute_with_no_circuits_returns_an_empty_list():
+    ctx = FlowContext(BackendSpec(), shots=30)
+    with fake_engine() as engine:
+        assert ctx.execute([]) == []
+    assert engine.calls == [] and ctx.usage["circuits"] == 0
+
+
+def test_every_circuit_of_a_run_gets_its_own_seed():
+    ctx = FlowContext(BackendSpec(seed=500), shots=10)
+    with fake_engine(lambda circuit, shots, seed: {"0": seed}):
+        first = ctx.execute(circuits(3))
+        second = ctx.execute(circuits(2))
+    assert [counts["0"] for counts in first + second] == [500, 501, 502, 503, 504]
+
+
+def test_without_a_seed_none_reaches_the_engine():
+    ctx = FlowContext(BackendSpec(), shots=10)
+    with fake_engine() as engine:
+        ctx.execute(circuits(2))
+    assert [seed for call in engine.calls for seed in call.seeds] == [None, None]
+
+
+def test_execute_records_the_engine_that_ran():
+    ctx = FlowContext(BackendSpec(device="GPU", precision="single"), shots=10)
+    assert ctx.engine_info == {}
+    with fake_engine(version="4.5.6"):
+        ctx.execute(circuits(1))
+    assert ctx.engine_info["id"] == "aer"
+    assert ctx.engine_info["version"] == "4.5.6"
+    assert ctx.engine_info["device"] == "GPU"
+    assert ctx.engine_info["precision"] == "single"
+    assert "hostname" not in ctx.engine_info
+
+
+def test_larger_batches_keep_order_seeds_and_accounting(recorder):
+    ctx = FlowContext(BackendSpec(engine="qsimadv", seed=100), shots=10, reporter=recorder)
+    ctx.batch_size = 3
+
+    def seed_as_count(circuit, shots, seed):
+        return {format(int(circuit.name[1:]), "04b"): seed}
+
+    with fake_engine(seed_as_count, engine_id="qsimadv") as engine:
+        with ctx.step("run", "Run", kind="circuits"):
+            counts = ctx.execute(circuits(7))
+    # qsimadv takes a whole batch in one call
+    assert [len(call.circuits) for call in engine.calls] == [3, 3, 1]
+    assert counts == [{format(index, "04b"): 100 + index} for index in range(7)]
+    assert ctx.usage["circuits"] == 7 and ctx.usage["shots"] == 70
+    assert [event[2]["circuits_done"] for event in recorder.named("step_updated")] == [3, 6, 7]
+    assert FlowContext.batch_size == 1
+
+
+def test_cancellation_before_submitting_runs_nothing():
+    switch = Switch()
+    switch.on = True
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch)
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        ctx.execute(circuits(3))
+    assert engine.calls == [] and ctx.usage["circuits"] == 0
+
+
+def test_cancellation_between_batches_stops_the_rest():
+    with fake_engine(name_as_counts) as engine:
+        ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=2), limits=limits(1))
+        with pytest.raises(RunCancelled):
+            ctx.execute(circuits(6))
+    assert [circuit.name for circuit in engine.circuits] == ["c0", "c1"]
+    assert ctx.usage["circuits"] == 2 and ctx.usage["shots"] == 20
+
+
+def test_execute_refuses_to_exceed_max_circuits():
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_circuits=4))
+    with fake_engine() as engine:
+        ctx.execute(circuits(3))
+        with pytest.raises(LimitExceeded, match="4"):
+            ctx.execute(circuits(2))
+    assert len(engine.circuits) == 3
+
+
+def test_execute_stops_when_the_run_budget_is_spent():
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_run_seconds=0), ())
+    time.sleep(0.01)
+    with fake_engine() as engine, pytest.raises(LimitExceeded, match="budget"):
+        ctx.execute(circuits(1))
+    assert engine.calls == []
+
+
+def test_engine_errors_come_through_execute():
+    def explode(circuit, shots, seed):
+        raise MemoryError("out of memory")
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    with fake_engine(explode), pytest.raises(EngineRunError, match="out of memory"):
+        ctx.execute(circuits(2))
+    assert ctx.usage["circuits"] == 0
+
+
+def test_execute_reports_progress_on_the_open_circuits_step(recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
+    with fake_engine(name_as_counts), ctx.step("run", "Run", kind="circuits"):
+        ctx.execute(circuits(3))
+    progress = [event[2] for event in recorder.named("step_updated")]
+    assert progress == [
+        {"circuits_total": 3, "circuits_done": 1},
+        {"circuits_total": 3, "circuits_done": 2},
+        {"circuits_total": 3, "circuits_done": 3},
+    ]
+    assert recorder.named("step_finished")[0][3] == {"circuits_total": 3, "circuits_done": 3}
+
+
+def test_execute_leaves_a_classical_step_alone(recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
+    with fake_engine(name_as_counts), ctx.step("mixed", "Mixed"):
+        ctx.execute(circuits(2))
+    assert recorder.named("step_updated") == []
+
+
+# --- execute, inside a Prefect flow: batches go through the task runner ------------------------------
+
+
+def run_in_flow(body, task_runner=None):
+    from prefect import flow
+
+    options = {"task_runner": task_runner} if task_runner is not None else {}
+
+    @flow(name="context-test", validate_parameters=False, **options)
+    def harness():
+        return body()
+
+    return harness()
+
+
+def test_flow_execute_keeps_input_order(prefect_harness):
+    ctx = FlowContext(BackendSpec(), shots=30, limits=limits(max_parallel=4))
+    # later circuits finish first, so order must come from bookkeeping and not from timing
+    delays = {f"c{index}": 0.02 * (8 - index) for index in range(8)}
+
+    def slow_counts(circuit, shots, seed):
+        time.sleep(delays[circuit.name])
+        return name_as_counts(circuit, shots, seed)
+
+    with fake_engine(slow_counts):
+        counts = run_in_flow(lambda: ctx.execute(circuits(8)))
+    assert counts == [{format(index, "04b"): 30} for index in range(8)]
+    assert ctx.usage == {"circuits": 8, "shots": 240, "engine_seconds": ctx.usage["engine_seconds"]}
+    assert ctx.usage["engine_seconds"] > 0.0
+
+
+def gathering(expected: int):
+    """Counts for the stand-in that hold each call until ``expected`` calls are in flight together.
+
+    If batches really overlap, the first ``expected`` calls release each other at once. If they do
+    not, each waits out the timeout alone and the peak the engine records stays below ``expected``.
+    """
+    state = {"now": 0, "peak": 0}
+    changed = threading.Condition()
+
+    def counts(circuit, shots, seed):
+        with changed:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+            changed.notify_all()
+            changed.wait_for(lambda: state["peak"] >= expected, timeout=3)
+        time.sleep(0.02)
+        with changed:
+            state["now"] -= 1
+        return name_as_counts(circuit, shots, seed)
+
+    return counts
+
+
+@pytest.mark.parametrize("max_parallel", [1, 3])
+def test_flow_execute_respects_max_parallel(prefect_harness, max_parallel):
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=max_parallel))
+    with fake_engine(gathering(max_parallel)) as engine:
+        counts = run_in_flow(lambda: ctx.execute(circuits(7)))
+    assert counts == [{format(index, "04b"): 10} for index in range(7)]
+    assert len(engine.calls) == 7
+    assert all(len(call.circuits) == 1 for call in engine.calls)
+    # never more than max_parallel batches at once, and that many do run together
+    assert engine.max_in_flight == max_parallel
+
+
+def test_flow_execute_runs_one_batch_at_a_time_without_limits(prefect_harness):
+    ctx = FlowContext(BackendSpec(), shots=10)
+    with fake_engine(name_as_counts, delay=0.05) as engine:
+        run_in_flow(lambda: ctx.execute(circuits(3)))
+    assert engine.max_in_flight == 1
+
+
+def test_flow_execute_seeds_are_the_same_as_without_a_flow(prefect_harness):
+    ctx = FlowContext(BackendSpec(seed=500), shots=10, limits=limits(max_parallel=3))
+    with fake_engine(lambda circuit, shots, seed: {"0": seed}):
+        counts = run_in_flow(lambda: ctx.execute(circuits(3)) + ctx.execute(circuits(2)))
+    assert [one["0"] for one in counts] == [500, 501, 502, 503, 504]
+
+
+def test_flow_cancellation_before_submitting(prefect_harness):
+    switch = Switch()
+    switch.on = True
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch, limits=limits(max_parallel=2))
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        run_in_flow(lambda: ctx.execute(circuits(4)))
+    assert engine.calls == []
+
+
+def test_flow_cancellation_between_batches(prefect_harness):
+    with fake_engine(name_as_counts, delay=0.05) as engine:
+        ctx = FlowContext(
+            BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=2), limits=limits(max_parallel=2)
+        )
+        with pytest.raises(RunCancelled):
+            run_in_flow(lambda: ctx.execute(circuits(8)))
+    # the two batches in flight when the flag flipped are all that ever started
+    assert len(engine.calls) == 2
+    assert ctx.usage["circuits"] <= 2
+
+
+def test_flow_cancellation_while_a_batch_is_running_does_not_wait_for_it(prefect_harness):
+    release = threading.Event()
+    switch = Switch()
+    noticed_after: list[float] = []
+
+    def blocked(circuit, shots, seed):
+        switch.on = True
+        release.wait(timeout=30)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch, limits=limits(max_parallel=1))
+
+    def body():
+        started = time.monotonic()
+        try:
+            return ctx.execute(circuits(3))
+        except RunCancelled:
+            noticed_after.append(time.monotonic() - started)
+            raise
+        finally:
+            release.set()  # let the stuck batch go, whatever happened
+
+    with fake_engine(blocked) as engine, pytest.raises(RunCancelled):
+        run_in_flow(body)
+    # execute gave up while the batch was still held, long before its 30 s would have run out
+    assert noticed_after and noticed_after[0] < 15
+    assert len(engine.calls) == 1
+
+
+def test_flow_engine_error_keeps_its_type_and_fields(prefect_harness):
+    class QsimadvRunError(RuntimeError):
+        exit_code = 5
+        code = "E_ENGINE_QUBIT_RANGE"
+        family = "engine"
+        reason = "too many qubits"
+        hint = "use fewer"
+
+    def explode(circuit, shots, seed):
+        raise QsimadvRunError("raw")
+
+    ctx = FlowContext(BackendSpec(engine="qsimadv"), shots=10, limits=limits(max_parallel=2))
+    with fake_engine(explode, engine_id="qsimadv"):
+        with pytest.raises(EngineRunError) as caught:
+            run_in_flow(lambda: ctx.execute(circuits(2)))
+    assert caught.value.code == "E_ENGINE_QUBIT_RANGE" and caught.value.hint == "use fewer"
+
+
+# --- in-flight batches: keys and cancellation, with stand-in futures -----------------------------------
+
+
+class FutureCancelledError(Exception):
+    """Stands in for the error Dask raises from a future that was cancelled."""
+
+
+class KilledWorker(Exception):
+    """Stands in for the error Dask raises when the worker computing a task is gone."""
+
+
+class FakeDaskFuture:
+    """The part of a ``distributed.Future`` the context touches."""
+
+    def __init__(self, key, finished: bool = False) -> None:
+        self.key = key
+        self.finished = finished
+        self.cancel_calls = 0
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+
+    def done(self) -> bool:
+        return self.finished or self.cancel_calls > 0
+
+
+class FakePrefectFuture:
+    """A Prefect future wrapping a :class:`FakeDaskFuture`. It finishes when ``release`` is set."""
+
+    def __init__(self, key, outcome, release: threading.Event | None = None) -> None:
+        self.wrapped_future = FakeDaskFuture(key, finished=release is None)
+        self._outcome = outcome
+        self._release = release
+
+    def wait(self, timeout=None) -> None:
+        if self._release is not None and self._release.wait(timeout):
+            self.wrapped_future.finished = True
+
+    def result(self):
+        if self.wrapped_future.cancel_calls:
+            raise FutureCancelledError(f"{self.wrapped_future.key} cancelled")
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+def run_result(how_many: int = 1):
+    from qbitbridge.sim import RunResult
+
+    return RunResult(
+        counts=[{"0": 10}] * how_many,
+        seconds=0.01,
+        engine="aer",
+        engine_version="0.0-fake",
+        device="CPU",
+        precision="double",
+        metadata={},
+    )
+
+
+class FakeRunner:
+    """Hands out stand-in futures in place of the Prefect task; remembers them in order."""
+
+    def __init__(self, outcomes=None, release: threading.Event | None = None) -> None:
+        self.futures: list = []
+        self._outcomes = list(outcomes) if outcomes is not None else None
+        self._release = release
+
+    def install(self, ctx: FlowContext) -> "FakeRunner":
+        ctx._submitter = lambda: self.submit
+        return self
+
+    def submit(self, spec, batch, shots):
+        outcome = self._outcomes.pop(0) if self._outcomes else run_result(len(batch))
+        future = FakePrefectFuture(f"run-circuits-{len(self.futures)}", outcome, self._release)
+        self.futures.append(future)
+        return future
+
+
+def in_thread(function):
+    """Run ``function`` in a thread; returns (thread, box) where box gets 'result' or 'error'."""
+    box: dict = {}
+
+    def target():
+        try:
+            box["result"] = function()
+        except BaseException as error:
+            box["error"] = error
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def wait_until(condition, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out waiting for the test condition"
+        time.sleep(0.01)
+
+
+def test_no_keys_at_rest_and_cancel_is_harmless():
+    ctx = FlowContext(BackendSpec(), shots=10)
+    assert ctx.in_flight_keys() == []
+    assert ctx.cancel_in_flight() is None
+
+
+def test_no_keys_when_the_task_runner_is_not_dask():
+    class ThreadFuture:
+        """Like a future of the thread pool runner: the wrapped future has no key."""
+
+        def __init__(self, release):
+            self.wrapped_future = type(
+                "Wrapped", (), {"done": lambda self: release.is_set(), "cancel": lambda self: None}
+            )()
+            self._release = release
+
+        def wait(self, timeout=None):
+            self._release.wait(timeout)
+
+        def result(self):
+            return run_result()
+
+    release = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=2))
+    ctx._submitter = lambda: lambda spec, batch, shots: ThreadFuture(release)
+    thread, box = in_thread(lambda: ctx.execute(circuits(2)))
+    wait_until(lambda: len(ctx._in_flight) == 2)
+    assert ctx.in_flight_keys() == []
+    release.set()
+    thread.join(timeout=10)
+    assert box.get("result") == [{"0": 10}, {"0": 10}]
+
+
+def test_keys_of_batches_that_are_submitted_and_not_finished():
+    release = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=2))
+    runner = FakeRunner(release=release).install(ctx)
+
+    thread, box = in_thread(lambda: ctx.execute(circuits(3)))
+    wait_until(lambda: len(runner.futures) == 2)
+    # two batches fill the window; the third is not submitted yet
+    assert ctx.in_flight_keys() == ["run-circuits-0", "run-circuits-1"]
+    assert all(isinstance(key, str) for key in ctx.in_flight_keys())
+
+    release.set()
+    thread.join(timeout=10)
+    assert box.get("result") == [{"0": 10}] * 3
+    assert ctx.in_flight_keys() == []
+
+
+def test_a_finished_batch_is_not_listed_even_before_it_is_collected():
+    release = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=2))
+    runner = FakeRunner(release=release).install(ctx)
+    thread, _ = in_thread(lambda: ctx.execute(circuits(2)))
+    wait_until(lambda: len(runner.futures) == 2)
+    runner.futures[1].wrapped_future.finished = True  # done, while execute still waits on the first
+    assert ctx.in_flight_keys() == ["run-circuits-0"]
+    release.set()
+    thread.join(timeout=10)
+
+
+def test_non_string_keys_are_returned_as_strings():
+    release = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10)
+    runner = FakeRunner(release=release).install(ctx)
+    thread, _ = in_thread(lambda: ctx.execute(circuits(1)))
+    wait_until(lambda: len(runner.futures) == 1)
+    runner.futures[0].wrapped_future.key = ("run-circuits", 0)
+    assert ctx.in_flight_keys() == ["('run-circuits', 0)"]
+    release.set()
+    thread.join(timeout=10)
+
+
+def test_cancel_in_flight_cancels_the_futures_and_execute_raises_promptly(recorder):
+    release = threading.Event()  # never set: the batches would run "forever"
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder, limits=limits(max_parallel=2))
+    runner = FakeRunner(release=release).install(ctx)
+
+    def body():
+        with ctx.step("run", "Run", kind="circuits"):
+            return ctx.execute(circuits(5))
+
+    thread, box = in_thread(body)
+    wait_until(lambda: len(runner.futures) == 2)
+    started = time.monotonic()
+    ctx.cancel_in_flight()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert time.monotonic() - started < 5
+    assert isinstance(box.get("error"), RunCancelled)
+    assert [future.wrapped_future.cancel_calls >= 1 for future in runner.futures] == [True, True]
+    assert len(runner.futures) == 2  # the three batches still queued never started
+    assert ctx.in_flight_keys() == []
+    assert ctx.usage["circuits"] == 0
+    assert recorder.steps == [(1, "run", "circuits", "cancelled")]
+    release.set()
+
+
+def test_after_cancel_in_flight_the_run_is_cancelled():
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx.cancel_in_flight()
+    with pytest.raises(RunCancelled):
+        ctx.check_cancelled()
+    with fake_engine() as engine, pytest.raises(RunCancelled):
+        ctx.execute(circuits(1))
+    assert engine.calls == []
+    with pytest.raises(RunCancelled), ctx.step("build", "Build"):
+        pass
+
+
+def test_cancel_in_flight_never_raises():
+    release = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10)
+    runner = FakeRunner(release=release).install(ctx)
+    thread, box = in_thread(lambda: ctx.execute(circuits(1)))
+    wait_until(lambda: len(runner.futures) == 1)
+
+    def refuse():
+        raise ConnectionError("the scheduler has gone away")
+
+    runner.futures[0].wrapped_future.cancel = refuse
+    assert ctx.cancel_in_flight() is None
+    thread.join(timeout=10)
+    assert isinstance(box.get("error"), RunCancelled)
+    release.set()
+
+
+def test_is_cancelled_turning_true_stops_a_waiting_execute_and_cancels_its_batches():
+    release = threading.Event()
+    switch = Switch()
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch, limits=limits(max_parallel=3))
+    runner = FakeRunner(release=release).install(ctx)
+    thread, box = in_thread(lambda: ctx.execute(circuits(4)))
+    wait_until(lambda: len(runner.futures) == 3)
+    switch.on = True
+    thread.join(timeout=10)
+    assert isinstance(box.get("error"), RunCancelled)
+    assert all(future.wrapped_future.cancel_calls == 1 for future in runner.futures)
+    assert len(runner.futures) == 3 and ctx.in_flight_keys() == []
+    release.set()
+
+
+@pytest.mark.parametrize("error_type", [FutureCancelledError, KilledWorker])
+def test_a_batch_failing_after_cancellation_is_reported_as_cancelled(error_type):
+    switch = Switch()
+    switch_on_submit = FakeRunner(outcomes=[error_type("run-circuits-0")])
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=switch)
+    switch_on_submit.install(ctx)
+    original = switch_on_submit.submit
+
+    def submit(spec, batch, shots):
+        future = original(spec, batch, shots)
+        switch.on = True  # the cancellation arrives while the batch is out
+        return future
+
+    ctx._submitter = lambda: submit
+    with pytest.raises(RunCancelled) as caught:
+        ctx.execute(circuits(1))
+    assert isinstance(caught.value.__cause__, error_type)
+
+
+@pytest.mark.parametrize("error_type", [FutureCancelledError, KilledWorker])
+def test_the_same_failure_without_a_cancellation_propagates_unchanged(error_type):
+    failure = error_type("run-circuits-0")
+    ctx = FlowContext(BackendSpec(), shots=10)
+    runner = FakeRunner(outcomes=[failure]).install(ctx)
+    with pytest.raises(error_type) as caught:
+        ctx.execute(circuits(2))
+    assert caught.value is failure
+    assert len(runner.futures) == 1 and ctx.in_flight_keys() == []
+
+
+def test_a_minimal_future_with_only_key_cancel_and_result():
+    """Nothing but ``wrapped_future.key``, ``wrapped_future.cancel()`` and a ``result()`` that raises."""
+
+    class Wrapped:
+        key = "run-circuits-minimal"
+        cancelled = False
+
+        def cancel(self):
+            type(self).cancelled = True
+
+    class Minimal:
+        wrapped_future = Wrapped()
+
+        def result(self):
+            assert ctx.in_flight_keys() == ["run-circuits-minimal"]
+            ctx.cancel_in_flight()
+            raise FutureCancelledError("run-circuits-minimal")
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._submitter = lambda: lambda spec, batch, shots: Minimal()
+    with pytest.raises(RunCancelled):
+        ctx.execute(circuits(1))
+    assert Wrapped.cancelled is True
+    assert ctx.in_flight_keys() == []
+
+
+def test_keys_can_be_read_from_another_thread_while_execute_runs():
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4, max_circuits=500))
+    FakeRunner().install(ctx)  # every batch is finished as soon as it is submitted
+    stop = threading.Event()
+    problems: list = []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                assert isinstance(ctx.in_flight_keys(), list)
+            except BaseException as error:
+                problems.append(error)
+                return
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        counts = ctx.execute(circuits(300))
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    assert len(counts) == 300 and not problems

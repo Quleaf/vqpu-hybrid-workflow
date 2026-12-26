@@ -193,6 +193,33 @@ To use PBS, create a cluster YAML configuration for the site and set each worklo
 
 For a complete SLURM or PBS configuration example and setup notes, see [Using QBitBridge](docs/usage.rst#hpc-integration) in the documentation.
 
+## Algorithm templates
+
+QBitBridge ships classic quantum algorithms as ready-to-run templates. A template describes its own parameters, results and limits, and runs as a Prefect flow whose circuits go through the flow's task runner, on this machine or on the Dask workers of a cluster. Two simulation engines can be selected, `aer` (Qiskit Aer) and `qsimadv`.
+
+```bash
+# install the simulator engines
+pip install -e ".[sim]"
+
+# what is there, and what one template takes and returns
+python -m qbitbridge.algorithms list
+python -m qbitbridge.algorithms describe grover
+
+# run one; the steps are printed as they happen and the result is written as JSON
+python -m qbitbridge.algorithms run bernstein-vazirani --params '{"secret": "1011"}'
+python -m qbitbridge.algorithms run grover \
+    --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
+    --engine aer --device CPU --shots 2000 --seed 7 --out grover.json
+
+# the same, with the circuits on the workers of a cluster specification
+python -m qbitbridge.algorithms run grover --params '{"num_qubits": 10, "marked": ["1011001110"]}' \
+    --cluster workflow/clusters/example.yaml --runner circuit
+```
+
+Bitstrings follow Qiskit's order: the rightmost character is qubit 0. The same can be done from Python with `qbitbridge.algorithms.run_algorithm`, and `qbitbridge.sim` can be used on its own to run circuits on either engine. See [Algorithm templates](docs/algorithms.rst) for the options, the Python interface, and how to write and test a new template.
+
+The tests for these packages are in [tests](tests/). `python -m pytest` runs everything that does not need a simulator; the tests that execute circuits on a real engine are marked `sim` and are run with [scripts/run_sim_tests.sh](scripts/run_sim_tests.sh).
+
 ## Future work
 
 - Ongoing work to integrate Kubernetes with QBitBridge.

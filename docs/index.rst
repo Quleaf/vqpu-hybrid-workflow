@@ -55,6 +55,7 @@ Contents
    description
    installation
    usage
+   algorithms
    examples
    modules
 
