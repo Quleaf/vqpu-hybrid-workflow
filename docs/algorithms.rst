@@ -1,0 +1,422 @@
+.. _algorithms:
+
+Algorithm templates
+###################
+
+An algorithm template is a classic quantum algorithm packaged so that it can be listed, described,
+given parameters and run without writing a workflow. Each template describes itself: its parameters
+(as a JSON Schema, so a form can be generated from it), the results it produces, and the limits it
+runs within. Running one is a Prefect flow whose circuits go through the flow's task runner, so the
+same template runs on a laptop or on the Dask workers of a cluster.
+
+Two sub-packages provide this:
+
+* ``qbitbridge.sim`` builds a simulator back end from a plain description and runs circuits on it.
+* ``qbitbridge.algorithms`` holds the templates, their registry, the context a template runs in,
+  and a command line.
+
+Install the simulator engines with the ``sim`` extra:
+
+.. code-block:: bash
+
+   python -m pip install -e ".[sim]"
+
+The templates that ship with QBitBridge are:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 12 66
+
+   * - Id
+     - Category
+     - What it does
+   * - ``bernstein-vazirani``
+     - oracle
+     - Recovers a secret bitstring with one query to its oracle.
+   * - ``grover``
+     - search
+     - Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
+       success probability with the ideal curve.
+
+.. note::
+
+   Bitstrings follow Qiskit's order everywhere: the rightmost character is qubit 0 (classical bit 0).
+   A bitstring given as a parameter, such as a Bernstein-Vazirani secret or a Grover marked state,
+   is written the same way as the keys of the counts it produces.
+
+Running a template from the command line
+========================================
+
+.. code-block:: bash
+
+   python -m qbitbridge.algorithms list                 # a table of the templates
+   python -m qbitbridge.algorithms list --json          # the whole catalogue as JSON
+   python -m qbitbridge.algorithms describe grover      # one template: parameters, outputs, limits
+
+   python -m qbitbridge.algorithms run bernstein-vazirani --params '{"secret": "1011"}'
+   python -m qbitbridge.algorithms run grover \
+       --params '{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}' \
+       --shots 2000 --seed 7 --out grover.json
+
+``run`` prints each step as it happens on standard error and writes one JSON object, to the file
+named by ``--out`` or to standard output:
+
+.. code-block:: text
+
+   {
+     "outputs": {"success_curve": {...}, "counts": {...}, "best_iterations": {...}, ...},
+     "usage":   {"circuits": 6, "shots": 12000, "engine_seconds": ...},
+     "engine":  {"id": "aer", "version": "...", "device": "CPU", "precision": "double", ...}
+   }
+
+``outputs`` has one value per output the template declares (see `Output types`_), ``usage`` counts
+what the run executed, and ``engine`` names what ran it.
+
+The options of ``run`` are:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Option
+     - Meaning
+   * - ``--params JSON``
+     - The template's parameters as a JSON object, or ``@FILE`` to read them from a file.
+   * - ``--engine aer|qsimadv``
+     - The simulation engine (see :ref:`algorithms_engines`).
+   * - ``--device CPU|GPU``
+     - Where the engine runs.
+   * - ``--shots N``
+     - Shots per circuit (default 1024).
+   * - ``--seed N``
+     - Simulator seed, for repeatable counts.
+   * - ``--noise depolarizing:P1,P2``
+     - Depolarising noise with probability ``P1`` after each one-qubit gate and ``P2`` after each
+       two-qubit gate. Circuits are transpiled to ``rz``, ``sx``, ``x`` and ``cx`` first; the error
+       is attached to ``sx``, ``x`` and ``cx``.
+   * - ``--precision single|double``
+     - Floating-point precision; the engine's own default when omitted.
+   * - ``--option KEY=VALUE``
+     - An engine-specific option, for example ``--option sampling_mode=per_trajectory``. May be repeated.
+   * - ``--out FILE``
+     - Write the result to a file.
+   * - ``--cluster NAME_OR_YAML`` and ``--runner NAME``
+     - Run the circuits on a cluster (see below).
+
+The exit status is 0 on success, 2 when the command line or the parameters cannot be used, and 1
+when the run itself fails.
+
+A Prefect API is needed to run a flow. If ``PREFECT_API_URL`` is set it is used; otherwise a local
+run starts Prefect's own temporary server for the duration of the command.
+
+On a cluster
+------------
+
+``--cluster`` takes the name of a cluster specification, or the path of one, exactly as
+:func:`qbitbridge.clusters.get_dask_runners` does (see :ref:`usage`). The specification's task runner
+named by ``--runner`` (default ``circuit``) becomes the flow's task runner, so every circuit batch is
+a task on a Dask worker started through Slurm or PBS:
+
+.. code-block:: bash
+
+   export PREFECT_API_URL=http://<prefect-host>:4200/api
+   python -m qbitbridge.algorithms run grover \
+       --params '{"num_qubits": 10, "marked": ["1011001110"]}' \
+       --device GPU --cluster workflow/clusters/example.yaml --runner circuit
+
+The workers must be able to reach the Prefect server, so a cluster run requires ``PREFECT_API_URL``;
+the temporary server of a local run is not reachable from other nodes. The workers also need the
+same Python environment as the command: QBitBridge, Qiskit and the engine.
+
+Running a template from Python
+==============================
+
+.. code-block:: python
+
+   from qbitbridge.sim import BackendSpec
+   from qbitbridge.algorithms import FlowContext, LoggingReporter, run_algorithm
+
+   ctx = FlowContext(
+       backend=BackendSpec(engine="aer", device="CPU", seed=7),
+       shots=2000,
+       reporter=LoggingReporter(),
+   )
+   outputs = run_algorithm("bernstein-vazirani", {"secret": "1011"}, ctx)
+   print(outputs["recovered"])            # {"value": "1011", "unit": None}
+   print(ctx.usage)                       # {"circuits": 1, "shots": 2000, "engine_seconds": ...}
+
+``run_algorithm(algorithm_id, params, ctx, task_runner=None)`` validates the parameters, asks the
+template for its plan, checks the plan against the limits, runs the template as a Prefect flow and
+returns its outputs. Pass a ``DaskTaskRunner`` as ``task_runner`` to run the circuits on a Dask
+cluster. It raises ``ParamError`` for a bad parameter, ``LimitExceeded`` when the run needs more than
+the limits allow, ``RunCancelled`` when the run is cancelled, and ``EngineUnavailable`` or
+``EngineRunError`` when the engine cannot run or fails.
+
+The :class:`FlowContext` carries what is specific to one run. Use a new one for every run.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Field
+     - Meaning
+   * - ``backend``
+     - A ``BackendSpec``: how circuits are simulated.
+   * - ``shots``
+     - Shots per circuit.
+   * - ``reporter``
+     - Receives ``step_started``, ``step_updated``, ``step_finished`` and ``output`` calls as the run
+       progresses. ``NullReporter`` (the default) ignores them, ``LoggingReporter`` logs them. Steps
+       are reported from the flow body on the driver, never from a worker, so a reporter can be any
+       ordinary object.
+   * - ``is_cancelled``
+     - A function that returns ``True`` once the run should stop. It is checked before each step,
+       before circuits are submitted, between batches and while a batch is awaited.
+   * - ``limits``
+     - The ``Limits`` in effect. ``None`` means the template's own.
+   * - ``usage``
+     - ``{"circuits", "shots", "engine_seconds"}``, kept up to date while the run executes circuits.
+
+Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
+Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
+the task runner is not Dask. ``ctx.cancel_in_flight()`` cancels those batches so that nothing still
+queued starts, and makes the run raise ``RunCancelled`` promptly. Dask cannot interrupt a task that
+is already computing: stopping that task means stopping its worker, which is up to the owner of the
+cluster. Both methods may be called from another thread.
+
+.. _algorithms_engines:
+
+Engines
+=======
+
+``qbitbridge.sim`` runs circuits on one of two engines, chosen by ``BackendSpec.engine``:
+
+* ``aer``: Qiskit Aer (``qiskit_aer.AerSimulator``).
+* ``qsimadv``: the qsimadv simulator, through its ``qsimadv_aer`` front end. It needs the
+  ``qsimadv_aer`` package and a ``qsimadv`` executable, found on ``PATH`` or through the
+  ``QSIMADV_BIN`` environment variable.
+
+``probe_engines()`` reports the engines that can really run in the current environment, with their
+versions, devices and methods:
+
+.. code-block:: python
+
+   from qbitbridge.sim import BackendSpec, probe_engines, run_circuits
+
+   for engine in probe_engines():
+       print(engine.to_dict())
+
+   result = run_circuits(BackendSpec(engine="aer", seed=7), [circuit], shots=1024)
+   print(result.counts[0], result.seconds, result.engine_version)
+
+A ``BackendSpec`` is plain data that survives being pickled and sent to a worker:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Field
+     - Meaning
+   * - ``engine``
+     - ``"aer"`` or ``"qsimadv"``.
+   * - ``method``
+     - Simulation method, named as Qiskit Aer names them (default ``"automatic"``).
+   * - ``device``
+     - ``"CPU"`` or ``"GPU"``.
+   * - ``precision``
+     - ``"single"``, ``"double"`` or ``None`` for the engine's default. The defaults differ between
+       engines and devices; the precision that was used is reported in the result.
+   * - ``noise_model``
+     - A ``qiskit_aer.noise.NoiseModel``, or ``None`` for an ideal run.
+   * - ``basis_gates``, ``coupling_map``
+     - A transpile target, or ``None``.
+   * - ``seed``
+     - Simulator seed. Circuit ``i`` of one ``run_circuits`` call runs with ``seed + i``; within a
+       template run, circuit number ``n`` of the whole run runs with ``seed + n``.
+   * - ``options``
+     - Engine-specific options passed to the back end as they are, for example
+       ``{"sampling_mode": "per_trajectory"}`` or ``{"timeout": 600}`` for ``qsimadv``.
+   * - ``prepare``
+     - An optional device hook, described below.
+
+``run_circuits`` works in one of two modes:
+
+* **Without a hook.** Each circuit is transpiled to ``basis_gates`` / ``coupling_map`` when either is
+  set. Otherwise a circuit is decomposed only as far as it must be: to the noise model's gates when
+  there is a noise model (a noise model is keyed on gate names), and to gates the engine accepts.
+  All circuits then run on one back end built with ``noise_model``.
+* **With a hook.** ``prepare(circuit, shots)`` is called for each circuit and returns the circuit to
+  run and the noise model to run it with. The returned circuit runs as it is, and nothing else is
+  transpiled. This is for callers that own a device model: the noise model depends on the layout the
+  routing chose, so it has to be built per circuit. The hook must be picklable, and an exception it
+  raises propagates unchanged.
+
+An engine failure is raised as ``EngineRunError``, which carries the engine's own ``code``,
+``family``, ``reason`` and ``hint`` when the engine reports them.
+
+.. note::
+
+   With a noise model, ``qsimadv`` samples in its ``"average"`` mode unless told otherwise, which is
+   not the same statistical procedure as one noise trajectory per shot. Set
+   ``options={"sampling_mode": "per_trajectory"}`` to get one trajectory per shot. The mode that was
+   used is reported in ``RunResult.metadata["sampling_mode"]``.
+
+Output types
+============
+
+A template declares its outputs, each with one of six types. The type fixes the shape of the value,
+and every value is JSON-serialisable:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 14 86
+
+   * - Type
+     - Value
+   * - ``counts``
+     - ``{"counts": {"<bitstring>": int}, "shots": int}``
+   * - ``series``
+     - ``{"x_label": str, "y_label": str, "series": [{"name": str, "x": [number], "y": [number]}]}``
+   * - ``table``
+     - ``{"columns": [str], "rows": [[str | number | bool | null]]}``
+   * - ``scalar``
+     - ``{"value": number | str | bool, "unit": str | null}``
+   * - ``text``
+     - ``{"text": str}``
+   * - ``circuit``
+     - ``{"qasm3": str, "num_qubits": int, "depth": int}``
+
+``qbitbridge.algorithms.outputs`` has a constructor for each type (``counts_value``,
+``series_value``, ``table_value``, ``scalar_value``, ``text_value``, ``circuit_value``), and
+``qbitbridge.algorithms.base.validate_output`` checks a value against its type. ``run_algorithm``
+applies that check to everything a template returns, so a malformed output never leaves a run.
+
+Writing a new template
+======================
+
+A template is one module in ``qbitbridge/algorithms/`` plus its tests. Use
+``bernstein_vazirani.py`` (one circuit) and ``grover.py`` (several circuits in parallel) as models.
+
+Files to add or change
+----------------------
+
+#. ``qbitbridge/algorithms/<name>.py``: the template.
+#. ``qbitbridge/algorithms/registry.py``: add the module name to ``_BUILTIN_MODULES``.
+#. ``tests/test_<name>.py``: its tests.
+#. The table at the top of this page.
+
+What the module contains
+------------------------
+
+**A parameter model.** A ``pydantic.BaseModel`` with ``extra="forbid"``. Its JSON Schema is what a
+front end builds a form from, so:
+
+* every field, including those of nested models, has a ``title`` and a ``description``;
+* ranges, lengths and patterns are declared on the field (``ge``, ``le``, ``min_length``,
+  ``pattern``, ...) so that they appear in the schema;
+* a field that is a bitstring says in its description that the rightmost character is qubit 0;
+* checks that involve more than one field go in a ``model_validator`` and raise ``ParamError``
+  with a sentence a non-expert can act on.
+
+**Pure builder functions.** Parameters to circuits, and counts to results. They import Qiskit inside
+the function body, and never import Prefect, so they can be tested with neither.
+
+**A plan function.** ``plan(params) -> RunPlan`` gives the exact number of qubits and an upper bound
+on the circuits (and on optimiser iterations, or 0) without building a circuit. It is what the
+limits are checked against before anything runs.
+
+**A run function.** ``run(params, ctx) -> {output key: value}`` wraps each stage in ``ctx.step``,
+runs circuits with ``ctx.execute`` and returns one value per declared output:
+
+.. code-block:: python
+
+   def run(params: MyParams, ctx: FlowContext) -> dict:
+       with ctx.step("build", "Build the circuits", num_qubits=params.num_qubits) as step:
+           circuits = [build_circuit(params, point) for point in points(params)]
+           step.update(circuits=len(circuits))
+
+       with ctx.step("run", "Run the circuits", kind="circuits"):
+           all_counts = ctx.execute(circuits)        # counts, in the order of the circuits
+
+       with ctx.step("analyse", "Work out the result"):
+           analysis = analyse_counts(params, all_counts)
+
+       return {
+           "curve": series_value("x", "y", [("measured", analysis["x"], analysis["y"])]),
+           "best": scalar_value(analysis["best"]),
+       }
+
+``ctx.execute`` submits the circuits to the flow's task runner in batches, at most
+``limits.max_parallel`` at a time, returns the counts in input order and keeps ``ctx.usage`` up to
+date. A template that loops, such as a variational algorithm, uses one step per iteration, calls
+``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``.
+
+**A spec.** The module ends by registering its description:
+
+.. code-block:: python
+
+   SPEC = register(
+       AlgorithmSpec(
+           id="my-algorithm",                # kebab-case, never changes
+           version="1.0.0",                  # bump on any change to parameters or outputs
+           title="My algorithm",
+           summary="One paragraph on what it does and what the user sees.",
+           category="oracle",                # oracle, search, phase, variational or sweep
+           params_model=MyParams,
+           outputs=(
+               OutputSpec("curve", "Measured curve", "series", "What the curve shows."),
+               OutputSpec("best", "Best value", "scalar", "What the number means."),
+           ),
+           limits=Limits(max_qubits=12, max_circuits=32, max_iterations=0, max_parallel=8, max_run_seconds=900),
+           run=run,
+           plan=plan,
+       )
+   )
+
+``register`` refuses a spec that breaks these rules, for example a parameter without a description
+or an output of an unknown type.
+
+Testing a template
+------------------
+
+Tests must not need a simulator to be useful. ``qbitbridge.sim.testing.fake_engine`` replaces an
+engine with a stand-in that returns the counts a test gives it and records the circuits it received:
+
+.. code-block:: python
+
+   from qbitbridge.sim import BackendSpec
+   from qbitbridge.sim.testing import fake_engine
+   from qbitbridge.algorithms import FlowContext, validate_params
+
+   def test_run_reports_the_secret():
+       ctx = FlowContext(BackendSpec(), shots=100)
+       with fake_engine({"1011": 100}) as engine:
+           outputs = SPEC.run(validate_params(SPEC, {"secret": "1011"}), ctx)
+       assert outputs["recovered"]["value"] == "1011"
+       assert engine.circuits[0].num_qubits == 5
+
+Test the circuits by their structure (which qubits a gate acts on, how many gates of each kind), the
+analysis with hand-written counts, and a whole run with the stand-in engine. Tests that execute a
+circuit on a real engine are marked ``sim``; they take the engine and device from the environment
+variables ``QBB_TEST_ENGINE`` (default ``aer``) and ``QBB_TEST_DEVICE`` (default ``CPU``) through the
+``sim_spec`` fixture. A plain ``pytest`` leaves them out, and ``scripts/run_sim_tests.sh`` runs them:
+
+.. code-block:: bash
+
+   python -m pytest                                               # everything that does not simulate
+   scripts/run_sim_tests.sh                                       # the simulator tests, on aer / CPU
+   QBB_TEST_ENGINE=qsimadv QBB_TEST_DEVICE=GPU scripts/run_sim_tests.sh
+
+Checklist
+---------
+
+* The id is kebab-case and the version is ``MAJOR.MINOR.PATCH``.
+* Every parameter has a title and a description; bitstring parameters state the bit order.
+* Invalid parameters raise ``ParamError`` with a message that says what to change.
+* ``plan`` is exact about qubits, an upper bound on circuits, and builds no circuit.
+* The builder and analysis functions run without Prefect and without a simulator.
+* ``run`` wraps its stages in ``ctx.step`` and runs every circuit through ``ctx.execute``.
+* Every declared output is returned in the shape of its type; numbers are plain ``int`` or ``float``.
+* The module is listed in ``_BUILTIN_MODULES`` and in the table at the top of this page.
+* The tests cover parameters, plan, circuit structure, analysis, a run on the stand-in engine, and,
+  marked ``sim``, a run on a real engine that checks the physics.
