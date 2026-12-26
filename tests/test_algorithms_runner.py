@@ -332,7 +332,16 @@ def test_the_run_budget_is_enforced(prefect_harness, recorder):
     with fake_engine(delay=0.02) as engine:
         with pytest.raises(LimitExceeded, match="budget"):
             run_algorithm("probe", {"copies": 4}, context(recorder, limits=spent))
-    assert len(engine.calls) < 4
+    # the first circuit starts the clock, so with no time at all it is the only one
+    assert len(engine.calls) == 1
+
+
+def test_a_run_that_ends_with_its_budget_spent_is_a_result(prefect_harness, recorder):
+    spent = Limits(max_qubits=6, max_circuits=8, max_iterations=0, max_parallel=1, max_run_seconds=0)
+    with fake_engine():
+        outputs = run_algorithm("probe", {"copies": 1}, context(recorder, limits=spent))
+    assert outputs["note"] == {"text": "1 circuits"}
+    assert [step[3] for step in recorder.steps] == ["completed"] * 3
 
 
 def test_run_algorithm_is_exported_lazily():

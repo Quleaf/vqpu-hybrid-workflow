@@ -11,6 +11,7 @@ import dataclasses
 import pytest
 
 from qbitbridge.sim import BackendSpec, EngineRunError
+from qbitbridge.algorithms import context as context_module
 from qbitbridge.sim.testing import fake_engine
 from qbitbridge.algorithms.base import (
     Limits,
@@ -383,13 +384,85 @@ def test_execute_refuses_to_exceed_max_circuits():
     assert len(engine.circuits) == 3
 
 
-def test_execute_stops_when_the_run_budget_is_spent():
+# --- the time budget ---------------------------------------------------------------------------------
+
+
+class Clock:
+    """Stands in for the ``time`` module inside the context: time passes only when a test says so."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch) -> Clock:
+    clock = Clock()
+    monkeypatch.setattr(context_module, "time", clock)
+    return clock
+
+
+def test_time_before_the_first_circuit_does_not_count_towards_the_budget(clock, recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
+    ctx._bind(limits(max_run_seconds=10), ())
+    clock.now += 500  # reading, building, waiting: nothing has run yet
+    with ctx.step("build", "Build"):
+        clock.now += 500
+    with fake_engine(name_as_counts):
+        assert len(ctx.execute(circuits(2))) == 2
+    assert recorder.steps == [(1, "build", "classical", "completed")]
+
+
+def test_the_budget_counts_from_the_start_of_the_first_circuit(clock):
     ctx = FlowContext(BackendSpec(), shots=10)
-    ctx._bind(limits(max_run_seconds=0), ())
-    time.sleep(0.01)
-    with fake_engine() as engine, pytest.raises(LimitExceeded, match="budget"):
-        ctx.execute(circuits(1))
-    assert engine.calls == []
+    ctx._bind(limits(max_run_seconds=10), ())
+    clock.now += 500
+
+    def six_seconds(circuit, shots, seed):
+        clock.now += 6
+        return {"0": shots}
+
+    message = "the run used up its time budget of 10 s, counted from the start of its first circuit"
+    with fake_engine(six_seconds) as engine, pytest.raises(LimitExceeded) as caught:
+        ctx.execute(circuits(5))
+    assert str(caught.value) == message
+    # the second began after 6 s and was let finish; after 12 s no third was started
+    assert len(engine.calls) == 2
+
+
+def test_a_result_that_is_in_is_kept_however_late_it_is(clock, recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=recorder)
+    ctx._bind(limits(max_run_seconds=10), ())
+
+    def very_slow(circuit, shots, seed):
+        clock.now += 1000
+        return {"0": shots}
+
+    with fake_engine(very_slow) as engine:
+        assert ctx.execute(circuits(1)) == [{"0": 10}]
+        # the last circuit has returned: what follows works on results that exist
+        with ctx.step("analyse", "Analyse"):
+            clock.now += 1000
+        assert ctx.execute([]) == []
+        # another circuit would be more of the run, and there is no time left for that
+        with pytest.raises(LimitExceeded, match="budget"):
+            ctx.execute(circuits(1))
+    assert len(engine.calls) == 1
+    assert recorder.steps == [(1, "analyse", "classical", "completed")]
+
+
+def test_a_context_that_is_bound_again_starts_a_new_budget(clock):
+    ctx = FlowContext(BackendSpec(), shots=10)
+    for _ in range(2):
+        ctx._bind(limits(max_run_seconds=10), ())
+        with fake_engine(name_as_counts):
+            ctx.execute(circuits(1))
+        clock.now += 100
+
+
+# --- execute, continued -------------------------------------------------------------------------------
 
 
 def test_engine_errors_come_through_execute():
@@ -568,6 +641,51 @@ def test_flow_cancellation_while_a_batch_is_running_does_not_wait_for_it(prefect
     # execute gave up while the batch was still held, long before its 30 s would have run out
     assert noticed_after and noticed_after[0] < 15
     assert len(engine.calls) == 1
+
+
+def test_flow_budget_ends_a_batch_that_is_still_running(prefect_harness):
+    release = threading.Event()
+    gave_up_after: list[float] = []
+
+    def held(circuit, shots, seed):
+        release.wait(timeout=30)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_run_seconds=1), ())
+
+    def body():
+        started = time.monotonic()
+        try:
+            return ctx.execute(circuits(1))
+        finally:
+            gave_up_after.append(time.monotonic() - started)
+            release.set()
+
+    with fake_engine(held), pytest.raises(LimitExceeded, match="time budget of 1 s"):
+        run_in_flow(body)
+    assert 1 <= gave_up_after[0] < 15
+    assert ctx.usage["circuits"] == 0
+
+
+def test_flow_waiting_for_a_free_thread_does_not_use_up_the_budget(prefect_harness):
+    """One thread runs the circuits and something else keeps it busy for longer than the whole budget."""
+    from prefect import task
+    from prefect.task_runners import ThreadPoolTaskRunner
+
+    @task(name="somebody-else")
+    def busy():
+        time.sleep(2.0)
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_run_seconds=1), ())
+
+    def body():
+        busy.submit()
+        return ctx.execute(circuits(1))
+
+    with fake_engine(name_as_counts):
+        assert run_in_flow(body, ThreadPoolTaskRunner(max_workers=1)) == [{"0000": 10}]
 
 
 def test_flow_engine_error_keeps_its_type_and_fields(prefect_harness):
@@ -1077,3 +1195,76 @@ def test_cancel_in_flight_does_not_wait_for_a_batch_computing_in_the_calling_thr
         thread.join(timeout=30)
     assert isinstance(box.get("error"), RunCancelled)
     assert [circuit.name for circuit in engine.circuits] == ["c0"]
+
+
+# --- how the start of a batch is learned, with stand-in futures -------------------------------------------
+
+
+class FakeDaskClient:
+    """The part of a ``distributed.Client`` the context touches."""
+
+    def __init__(self) -> None:
+        self.handlers: dict = {}
+
+    def subscribe_topic(self, topic, handler) -> None:
+        assert topic not in self.handlers
+        self.handlers[topic] = handler
+
+
+class DaskLike:
+    """A task runner with a Dask client."""
+
+    def __init__(self) -> None:
+        self.client = FakeDaskClient()
+
+
+def test_a_queued_batch_uses_no_budget_and_a_started_one_does(clock):
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx.poll_seconds = 0.01
+    ctx._bind(limits(max_run_seconds=10), ())
+    runner = FakeRunner(release=threading.Event()).install(ctx)
+    dask = DaskLike()
+    topic = ctx._listen_for_the_start(dask)
+    assert ctx._listen_for_the_start(dask) == topic  # one subscription for the whole run
+
+    thread, box = in_thread(lambda: ctx.execute(circuits(1)))
+    wait_until(lambda: runner.futures)
+    clock.now += 500  # nothing says that the batch computes: it waits for a worker
+    time.sleep(0.2)
+    assert thread.is_alive() and "error" not in box
+
+    dask.client.handlers[topic]((0.0, "started"))  # a worker takes it up
+    clock.now += 9
+    time.sleep(0.2)
+    assert thread.is_alive() and "error" not in box
+    clock.now += 2
+    thread.join(timeout=10)
+    assert isinstance(box.get("error"), LimitExceeded)
+    assert runner.futures[0].wrapped_future.cancel_calls == 1  # and Dask is asked to drop it
+
+
+def test_without_any_word_from_the_worker_the_start_follows_from_the_result(clock):
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_run_seconds=10), ())
+    finished = dataclasses.replace(run_result(), metadata={"task_seconds": 11.0})
+    runner = FakeRunner(outcomes=[finished, run_result()]).install(ctx)
+    # the first batch came back 11 s after it had started, which is past the budget: no second one
+    with pytest.raises(LimitExceeded, match="budget"):
+        ctx.execute(circuits(2))
+    assert len(runner.futures) == 1
+    assert "task_seconds" not in ctx.engine_info
+
+
+def test_a_task_runner_without_a_dask_client_is_not_listened_to():
+    ctx = FlowContext(BackendSpec(), shots=10)
+    assert ctx._listen_for_the_start(object()) is None
+
+    class Unwilling(DaskLike):
+        def __init__(self) -> None:
+            super().__init__()
+            self.client.subscribe_topic = self.refuse
+
+        def refuse(self, topic, handler):
+            raise RuntimeError("not connected")
+
+    assert ctx._listen_for_the_start(Unwilling()) is None

@@ -14,7 +14,12 @@ import pytest
 
 from qbitbridge.sim import RunResult, BackendSpec, EngineRunError
 from qbitbridge.sim.testing import fake_engine
-from qbitbridge.algorithms.base import Limits, RunCancelled, validate_output
+from qbitbridge.algorithms.base import (
+    Limits,
+    RunCancelled,
+    LimitExceeded,
+    validate_output,
+)
 from qbitbridge.algorithms.context import FlowContext
 from qbitbridge.algorithms.registry import get_algorithm
 
@@ -48,8 +53,14 @@ def circuits(how_many: int) -> list[QuantumCircuit]:
     return made
 
 
-def limits(max_parallel: int) -> Limits:
-    return Limits(max_qubits=8, max_circuits=100, max_iterations=0, max_parallel=max_parallel, max_run_seconds=600)
+def limits(max_parallel: int, max_run_seconds: int = 600) -> Limits:
+    return Limits(
+        max_qubits=8,
+        max_circuits=100,
+        max_iterations=0,
+        max_parallel=max_parallel,
+        max_run_seconds=max_run_seconds,
+    )
 
 
 # A Dask task runner pickles the flow and sends it along with every task, so the flow function has to
@@ -257,6 +268,55 @@ def test_dask_cancelled_run_raises_promptly_and_submits_nothing_more(prefect_har
     assert 1 <= len(reached) <= 4 and set(reached) <= {"c0", "c1", "c2", "c3"}
     assert ctx.usage["circuits"] == 0
     assert ctx.in_flight_keys() == []
+
+
+def test_dask_waiting_for_a_worker_does_not_use_up_the_time_budget(prefect_harness):
+    """The cluster has no worker until twice the run's whole time budget has passed."""
+    distributed = pytest.importorskip("distributed")
+    from prefect_dask import DaskTaskRunner
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_parallel=2, max_run_seconds=2), ())
+    with distributed.LocalCluster(
+        n_workers=0, threads_per_worker=1, processes=False, dashboard_address=":0"
+    ) as cluster:
+
+        def body():
+            threading.Timer(4.0, cluster.scale, args=(1,)).start()
+            started = time.monotonic()
+            counts = ctx.execute(circuits(2))
+            return counts, time.monotonic() - started
+
+        with fake_engine({"0": 10}):
+            counts, waited = run_in_flow(body, DaskTaskRunner(address=cluster.scheduler_address))
+    assert counts == [{"0": 10}] * 2
+    assert waited > 3.5  # it really did wait for longer than the budget
+
+
+def test_dask_time_budget_ends_a_batch_that_is_still_computing(prefect_harness):
+    """The worker says when it starts, so the budget can end while the first batch is still out."""
+    release = threading.Event()
+    gave_up_after: list[float] = []
+
+    def held(circuit, shots, seed):
+        release.wait(timeout=60)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10)
+    ctx._bind(limits(max_parallel=2, max_run_seconds=1), ())
+
+    def body():
+        started = time.monotonic()
+        try:
+            return ctx.execute(circuits(4))
+        finally:
+            gave_up_after.append(time.monotonic() - started)
+            release.set()
+
+    with fake_engine(held), pytest.raises(LimitExceeded, match="time budget of 1 s"):
+        run_in_flow(body, in_process_dask_runner())
+    assert 1 <= gave_up_after[0] < 30
+    assert ctx.usage["circuits"] == 0 and ctx.in_flight_keys() == []
 
 
 def test_dask_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):

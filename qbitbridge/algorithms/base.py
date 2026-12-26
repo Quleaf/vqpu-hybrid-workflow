@@ -85,7 +85,8 @@ class Limits:
         max_circuits: total circuits one run may execute.
         max_iterations: optimiser iterations; 0 for templates that do not iterate.
         max_parallel: circuit batches in flight at once.
-        max_run_seconds: wall-time budget of one run.
+        max_run_seconds: wall-time budget of one run, counted from the moment its first circuit starts to
+            compute. Waiting for the first worker does not use any of it.
     """
 
     max_qubits: int
