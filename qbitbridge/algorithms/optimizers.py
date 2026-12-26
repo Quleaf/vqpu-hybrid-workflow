@@ -76,8 +76,9 @@ COBYLA_FINAL_STEP = 0.01
 # SPSA moves every parameter at once, along a direction of plus and minus ones, so a step lowers the
 # objective on average only while a_k times the SUM of the objective's curvatures over all parameters
 # stays below 2. The default a is therefore SPSA_LEARNING_RATE divided by the number of parameters.
-# The constants suit an objective whose curvature along any one parameter is at most about 4 per
-# radian squared, which is what a fraction between 0 and 1 that oscillates four times per turn has.
+# The constant is sized for the fraction of edges a one-layer QAOA circuit cuts on a ring, which
+# bends by 4 per radian squared along either angle at its best angles: with n such parameters
+# a_0 times the sum of the curvatures is 2.4 / (1 + A)^alpha, below 2 from four iterations on.
 SPSA_ALPHA = 0.602
 SPSA_GAMMA = 0.101
 SPSA_LEARNING_RATE = 0.6
