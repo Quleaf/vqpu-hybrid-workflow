@@ -280,6 +280,12 @@ devices that ran are listed; setting the environment variable ``QBB_QSIMADV_DEVI
    result = run_circuits(BackendSpec(engine="aer", seed=7), [circuit], shots=1024)
    print(result.counts[0], result.seconds, result.engine_version)
 
+Every key of ``result.counts[i]`` is one bitstring with a character per classical bit of circuit
+``i``, the rightmost being classical bit 0, without spaces between classical registers. That holds
+for a circuit whose classical bits are partly in registers and partly not, too: Qiskit's own
+``Result.get_counts`` cuts the keys of such a circuit short, so the counts are read from the result
+as it stores them (``qbitbridge.sim.run.normalise_counts``).
+
 A ``BackendSpec`` is plain data that survives being pickled and sent to a worker:
 
 .. list-table::
