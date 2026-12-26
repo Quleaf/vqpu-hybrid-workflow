@@ -304,9 +304,10 @@ class FlowContext:
         batches run one after another in the calling thread. Circuit number ``n`` of the run,
         counting from 0 across calls, runs with seed ``backend.seed + n`` when a seed is set.
 
-        Cancellation is checked before anything is submitted, between batches, and while a batch is
-        awaited, so a cancelled run raises without waiting for batches that are still running.
-        ``usage`` is updated as each batch returns.
+        Cancellation is checked before anything is submitted, while a batch is awaited, and after
+        every batch, the last one included: a cancelled run raises without waiting for batches that
+        are still running, and never returns counts to carry on with. ``usage`` is updated as each
+        batch returns, so it also counts a batch that finished just as the run was cancelled.
 
         Args:
             circuits: the circuits, each with its measurements.
@@ -372,8 +373,10 @@ class FlowContext:
                     self._in_flight.append((start, future))
             while self._in_flight:
                 collect()
+                # After the last batch as well: a run cancelled while that batch was computing must
+                # stop here, not hand its counts on to the stage that follows.
+                self.check_cancelled()
                 if self._in_flight:
-                    self.check_cancelled()
                     self._check_budget()
         except BaseException:
             # whatever went wrong, nothing this call submitted is wanted any more

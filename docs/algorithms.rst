@@ -235,7 +235,7 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
        ordinary object.
    * - ``is_cancelled``
      - A function that returns ``True`` once the run should stop. It is checked before each step,
-       before circuits are submitted, between batches and while a batch is awaited.
+       before circuits are submitted, while a batch is awaited and after every batch, the last one included.
    * - ``limits``
      - The ``Limits`` in effect. ``None`` means the template's own.
    * - ``usage``

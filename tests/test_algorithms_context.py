@@ -351,6 +351,26 @@ def test_cancellation_between_batches_stops_the_rest():
     assert ctx.usage["circuits"] == 2 and ctx.usage["shots"] == 20
 
 
+def test_cancellation_during_the_last_batch_is_noticed():
+    """A run cancelled while its last batch computes stops there instead of going on to its next stage."""
+    with fake_engine(name_as_counts) as engine:
+        ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=3), limits=limits(1))
+        with pytest.raises(RunCancelled):
+            ctx.execute(circuits(3))
+    assert [circuit.name for circuit in engine.circuits] == ["c0", "c1", "c2"]
+    # the batch did run, and is accounted for
+    assert ctx.usage["circuits"] == 3 and ctx.usage["shots"] == 30
+    assert ctx.in_flight_keys() == []
+
+
+def test_cancellation_during_the_only_batch_is_noticed():
+    with fake_engine() as engine:
+        ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=1))
+        with pytest.raises(RunCancelled):
+            ctx.execute(circuits(1))
+    assert len(engine.calls) == 1 and ctx.usage["circuits"] == 1
+
+
 def test_execute_refuses_to_exceed_max_circuits():
     ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_circuits=4))
     with fake_engine() as engine:
@@ -498,6 +518,17 @@ def test_flow_cancellation_between_batches(prefect_harness):
     # the two batches in flight when the flag flipped are all that ever started
     assert len(engine.calls) == 2
     assert ctx.usage["circuits"] <= 2
+
+
+def test_flow_cancellation_during_the_last_batch(prefect_harness):
+    with fake_engine(name_as_counts) as engine:
+        ctx = FlowContext(
+            BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=4), limits=limits(max_parallel=1)
+        )
+        with pytest.raises(RunCancelled):
+            run_in_flow(lambda: ctx.execute(circuits(4)))
+    # the flag flipped while the last batch, alone in flight, was computing
+    assert len(engine.calls) == 4 and ctx.usage["circuits"] == 4
 
 
 def test_flow_cancellation_while_a_batch_is_running_does_not_wait_for_it(prefect_harness):
