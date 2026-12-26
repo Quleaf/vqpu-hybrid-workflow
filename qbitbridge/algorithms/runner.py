@@ -108,7 +108,8 @@ def run_algorithm(
 
     A run that has come to its end is not lost with Prefect: if the API cannot be reached to record the
     last state of the flow run, a warning is logged, and the outputs are returned, or the template's error
-    raised, all the same. The flow run then stays in the state Prefect last heard of.
+    raised, all the same. The flow run then stays in the state Prefect last heard of. This comes after
+    Prefect has given up trying, which takes some minutes unless ``PREFECT_CLIENT_MAX_RETRIES`` is lowered.
 
     Args:
         algorithm_id: the template's id.
