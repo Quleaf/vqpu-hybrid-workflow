@@ -162,6 +162,8 @@ cudaq = [
 sim = [
     "qiskit",
     "qiskit-aer",
+    # reads the OpenQASM 3 circuit of the parameter-sweep template
+    "qiskit-qasm3-import",
 ]
 
 all = [

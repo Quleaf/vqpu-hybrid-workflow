@@ -19,7 +19,7 @@ from .base import CATEGORIES, OUTPUT_TYPES, Limits, OutputSpec, AlgorithmSpec
 __all__ = ["catalogue", "get_algorithm", "list_algorithms", "register", "unregister"]
 
 # One module per template, each registering its spec on import. Add new templates here.
-_BUILTIN_MODULES: tuple[str, ...] = ("bernstein_vazirani", "grover", "qpe")
+_BUILTIN_MODULES: tuple[str, ...] = ("bernstein_vazirani", "grover", "qpe", "parameter_sweep")
 
 _REGISTRY: dict[str, AlgorithmSpec] = {}
 _builtins_loaded = False

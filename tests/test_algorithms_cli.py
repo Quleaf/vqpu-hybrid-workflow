@@ -44,7 +44,7 @@ def test_list_json_is_the_catalogue():
     assert proc.returncode == 0, proc.stderr
     listed = json.loads(proc.stdout)
     assert listed == catalogue()
-    assert {"bernstein-vazirani", "grover", "qpe"} <= {entry["id"] for entry in listed}
+    assert {"bernstein-vazirani", "grover", "qpe", "parameter-sweep"} <= {entry["id"] for entry in listed}
     for entry in listed:
         assert {"params_schema", "outputs", "limits"} <= set(entry)
 
@@ -57,6 +57,7 @@ def test_list_prints_a_table(capsys):
     assert ["bernstein-vazirani", "1.0.0", "oracle"] in rows
     assert ["grover", "1.0.0", "search"] in rows
     assert ["qpe", "1.0.0", "phase"] in rows
+    assert ["parameter-sweep", "1.0.0", "sweep"] in rows
 
 
 def test_list_and_describe_do_not_need_prefect():
