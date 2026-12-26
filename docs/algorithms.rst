@@ -93,7 +93,9 @@ named by ``--out`` or to standard output:
    }
 
 ``outputs`` has one value per output the template declares (see `Output types`_), ``usage`` counts
-what the run executed, and ``engine`` names what ran it.
+what the run executed, and ``engine`` names what ran it: the engine, its version, device and
+precision, and, from the process that ran the circuits, ``qiskit_version`` and ``batch_job_id`` (the
+Slurm job that process was in, ``null`` outside one). No host name is written.
 
 The options of ``run`` are:
 
@@ -235,7 +237,8 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
        ordinary object.
    * - ``is_cancelled``
      - A function that returns ``True`` once the run should stop. It is checked before each step,
-       before circuits are submitted, between batches and while a batch is awaited.
+       before every batch is submitted, while a batch is awaited and after every batch, the last one
+       included. Once it has been seen to be true, no further batch is submitted.
    * - ``limits``
      - The ``Limits`` in effect. ``None`` means the template's own.
    * - ``usage``
@@ -243,14 +246,34 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
 
 Two more attributes are filled in by the run and are not constructor arguments: ``ctx.flow_run_id``
 is the id of the Prefect flow run, as a string, from the moment the flow starts (``None`` before),
-and ``ctx.engine_info`` says which engine ran the circuits and in which version.
+and ``ctx.engine_info`` says which engine ran the circuits and in which version, together with the
+Qiskit version and the batch job id of the process that ran the latest batch.
 
 Two methods are for whoever owns the Dask cluster a run uses. ``ctx.in_flight_keys()`` returns the
 Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
-the task runner is not Dask. ``ctx.cancel_in_flight()`` cancels those batches so that nothing still
-queued starts, and makes the run raise ``RunCancelled`` promptly. Dask cannot interrupt a task that
-is already computing: stopping that task means stopping its worker, which is up to the owner of the
-cluster. Both methods may be called from another thread.
+the task runner is not Dask. ``ctx.cancel_in_flight()`` asks those batches to cancel and makes the
+run raise ``RunCancelled`` promptly. Both methods may be called from another thread.
+
+What a cancellation does to a run's batches depends on how far each one has got:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - The batch is
+     - After ``cancel_in_flight()`` has returned, or ``is_cancelled()`` was seen to be true
+   * - not submitted yet
+     - It is never submitted. This is guaranteed.
+   * - submitted and still queued
+     - It has been asked to cancel, and usually does not start. This is best effort: a task Dask had
+       already dispatched to a worker, behind one that is running there, can still start if the
+       worker gets to it before the cancellation does.
+   * - computing
+     - It is not interrupted and runs to its end. Dask cannot interrupt a running task.
+
+The results of batches that start or finish after the cancellation are discarded: they are not
+returned and not counted in ``usage``. Stopping the compute itself means stopping the workers, which
+is up to the owner of the cluster.
 
 .. _algorithms_engines:
 
@@ -279,6 +302,12 @@ devices that ran are listed; setting the environment variable ``QBB_QSIMADV_DEVI
 
    result = run_circuits(BackendSpec(engine="aer", seed=7), [circuit], shots=1024)
    print(result.counts[0], result.seconds, result.engine_version)
+
+Every key of ``result.counts[i]`` is one bitstring with a character per classical bit of circuit
+``i``, the rightmost being classical bit 0, without spaces between classical registers. That holds
+for a circuit whose classical bits are partly in registers and partly not, too: Qiskit's own
+``Result.get_counts`` cuts the keys of such a circuit short, so the counts are read from the result
+as it stores them (``qbitbridge.sim.run.normalise_counts``).
 
 A ``BackendSpec`` is plain data that survives being pickled and sent to a worker:
 
@@ -375,6 +404,9 @@ table after every bond length, so the progress can be watched while a run is und
   ``max_iterations`` once its steps have become small. ``"spsa"`` measures two points per iteration,
   always uses every iteration, and has a ``seed`` for its random directions. Both are behind
   ``qbitbridge.algorithms.optimizers.minimize``; the circuits of one iteration go to the engine together.
+  ``"cobyla"`` needs SciPy 1.16 or newer, which the package requires: older versions hold one lock for
+  the whole process while COBYLA runs, so ``minimize`` refuses to start it there
+  (``OptimizerUnavailable``) rather than let every other run in the process wait.
 * **The final point.** The values an optimiser collects on the way are not a fair estimate of where
   it ends up, so the final parameters are measured once more, with four times the shots of an
   iteration (at most 1,000,000): the ``sample`` step of ``qaoa-maxcut`` and the ``measure`` step of

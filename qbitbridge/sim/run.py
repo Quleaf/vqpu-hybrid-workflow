@@ -12,16 +12,21 @@
   as far as the engine needs, then run everything on one back end built with
   ``spec.noise_model``.
 
+Either way the counts come back keyed by one bitstring per outcome, as wide as
+the circuit has classical bits and with the rightmost character being classical
+bit 0, whatever registers those bits are in (see :func:`normalise_counts`).
+
 Qiskit is imported inside the functions that need it; Prefect is not imported.
 """
 
 from __future__ import annotations
 
+import os
 import time
 import socket
 from typing import TYPE_CHECKING, Any
 from dataclasses import replace, dataclass
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from . import engines
 from .spec import BackendSpec
@@ -30,7 +35,7 @@ from .engines import EngineRunError, EngineUnavailable
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
 
-__all__ = ["RunResult", "run_circuits"]
+__all__ = ["RunResult", "normalise_counts", "run_circuits"]
 
 # Instructions that are not gates: they never decide whether a circuit needs decomposing.
 _NON_GATE_OPS = frozenset({"measure", "barrier", "reset", "delay", "snapshot"})
@@ -46,14 +51,18 @@ class RunResult:
     """What one :func:`run_circuits` call produced.
 
     Attributes:
-        counts: one counts dictionary per circuit, in input order. Keys are bitstrings in Qiskit's
-            order: the rightmost character is classical bit 0.
+        counts: one counts dictionary per circuit, in input order. Every key is one bitstring with a
+            character per classical bit of the circuit, in Qiskit's order: the rightmost character is
+            classical bit 0, the first bit the circuit declares. There are no spaces between registers.
         seconds: wall time of the engine call(s), without the device hook or any transpile.
         engine: the engine that ran, ``"aer"`` or ``"qsimadv"``.
         engine_version: the version the engine reports.
         device: ``"CPU"`` or ``"GPU"``.
         precision: ``"single"`` or ``"double"``; None when the engine's default is not known.
-        metadata: further facts about the run, for example ``{"hostname": ..., "sampling_mode": ...}``.
+        metadata: further facts about the run and about the process that ran it, which on a cluster is
+            a worker and not the caller: ``hostname``, ``qiskit_version`` (the Qiskit that process
+            imported, or None), ``batch_job_id`` (the Slurm job it runs in, or None outside one),
+            ``method``, ``noisy``, and ``sampling_mode`` for ``qsimadv``.
     """
 
     counts: list[dict[str, int]]
@@ -144,6 +153,23 @@ def _engine_native(spec: BackendSpec, backend: Any, circuits: list) -> list:
 # --- running ---------------------------------------------------------------------------------
 
 
+def _qiskit_version() -> str | None:
+    try:
+        import qiskit
+    except ImportError:
+        return None
+    return str(getattr(qiskit, "__version__", "") or "") or None
+
+
+def _batch_job_id() -> str | None:
+    """The id of the Slurm job this process runs in; None outside one.
+
+    It names where a batch ran without naming a host, which is what a caller that has to find or stop
+    the worker behind a result needs.
+    """
+    return os.environ.get("SLURM_JOB_ID", "").strip() or None
+
+
 def _engine_error(engine: str, exc: Exception) -> Exception:
     """Turn whatever the engine raised into EngineRunError (or EngineUnavailable), without host details."""
     kind = type(exc).__name__
@@ -176,7 +202,58 @@ def _engine_error(engine: str, exc: Exception) -> Exception:
     return EngineRunError(f"{engine}: {kind}: {reason}", reason=reason)
 
 
-def _counts_of(result: Any, how_many: int) -> list[dict[str, int]]:
+def normalise_counts(counts: Mapping[Any, int], num_clbits: int) -> dict[str, int]:
+    """Counts keyed by one bitstring of ``num_clbits`` characters, the rightmost being classical bit 0.
+
+    Engines and Qiskit hand counts back in several spellings, and this accepts all of them:
+    hexadecimal keys (``"0x5"``, how a result stores them), integers, and bitstrings with or without
+    the spaces Qiskit puts between classical registers. Each becomes a plain bitstring, padded with
+    zeros on the left to ``num_clbits`` characters. Keys that turn out to be the same outcome are
+    added up. A bitstring that is already wider than ``num_clbits`` is kept as it is.
+
+    Raises:
+        ValueError: a key is none of the above.
+    """
+    width = max(0, int(num_clbits))
+    normalised: dict[str, int] = {}
+    for key, value in counts.items():
+        if isinstance(key, int) and not isinstance(key, bool):
+            bits = format(key, "b")
+        else:
+            text = str(key).replace(" ", "")
+            if text[:2].lower() == "0x":
+                try:
+                    bits = format(int(text, 16), "b")
+                except ValueError:
+                    raise ValueError(f"counts key {key!r} is not a bitstring") from None
+            elif text and set(text) <= {"0", "1"}:
+                bits = text
+            else:
+                raise ValueError(f"counts key {key!r} is not a bitstring")
+        bits = bits.zfill(width)
+        normalised[bits] = normalised.get(bits, 0) + int(value)
+    return normalised
+
+
+def _stored_counts(result: Any, index: int) -> Mapping[Any, int] | None:
+    """The counts of experiment ``index`` as the result stores them, before Qiskit formats the keys.
+
+    ``Result.get_counts`` cuts each key into one piece per classical register. A circuit that also
+    has classical bits in no register loses characters that way, and not the ones of the loose bits.
+    The stored counts, with hexadecimal keys, are complete. None when the result does not expose them.
+    """
+    data = getattr(result, "data", None)
+    if not callable(data):
+        return None
+    try:
+        stored = data(index).get("counts")
+    except Exception:
+        return None
+    return stored if isinstance(stored, Mapping) else None
+
+
+def _counts_of(result: Any, circuits: Sequence[Any]) -> list[dict[str, int]]:
+    """One counts dictionary per circuit, with full-width keys (see :func:`normalise_counts`)."""
     if getattr(result, "success", True) is False:
         statuses = [str(getattr(result, "status", "") or "")]
         statuses += [
@@ -186,7 +263,21 @@ def _counts_of(result: Any, how_many: int) -> list[dict[str, int]]:
         ]
         detail = "; ".join(dict.fromkeys(status for status in statuses if status))
         raise RuntimeError(detail or "the simulator reported that the run failed")
-    return [{str(key): int(value) for key, value in result.get_counts(index).items()} for index in range(how_many)]
+    counts: list[dict[str, int]] = []
+    for index, circuit in enumerate(circuits):
+        width = getattr(circuit, "num_clbits", 0)
+        stored = _stored_counts(result, index)
+        if stored is not None:
+            counts.append(normalise_counts(stored, width))
+            continue
+        # No stored counts to go by (a result that is not Qiskit's): the formatted ones are all there
+        # is. Keys that are not bitstrings at all are handed on as the engine gave them.
+        formatted = result.get_counts(index)
+        try:
+            counts.append(normalise_counts(formatted, width))
+        except ValueError:
+            counts.append({str(key): int(value) for key, value in formatted.items()})
+    return counts
 
 
 def _reported_run_info(job: Any) -> dict:
@@ -209,19 +300,19 @@ def _execute(
     try:
         if seeds is None:
             job = backend.run(circuits, shots=shots)
-            counts = _counts_of(job.result(), len(circuits))
+            counts = _counts_of(job.result(), circuits)
             info = _reported_run_info(job)
         elif engine == "qsimadv":
             # one call, one seed per circuit: the simulator starts once for the whole group
             per_circuit = [seed % _QSIMADV_SEED_MODULUS for seed in seeds]
             job = backend.run(circuits, shots=shots, seed_simulator=per_circuit)
-            counts = _counts_of(job.result(), len(circuits))
+            counts = _counts_of(job.result(), circuits)
             info = _reported_run_info(job)
         else:
             # Aer takes one seed per call, so each circuit is its own call and gets exactly seed + i
             for circuit, seed in zip(circuits, seeds):
                 job = backend.run(circuit, shots=shots, seed_simulator=seed)
-                counts.extend(_counts_of(job.result(), 1))
+                counts.extend(_counts_of(job.result(), [circuit]))
     except (EngineRunError, EngineUnavailable):
         raise
     except Exception as exc:
@@ -298,6 +389,10 @@ def run_circuits(
 
     metadata: dict[str, Any] = {
         "hostname": socket.gethostname(),
+        # Facts only the process that ran the circuits can give. On a cluster that is a worker: its
+        # Qiskit is the one that transpiled and ran them, whatever the caller has installed.
+        "qiskit_version": _qiskit_version(),
+        "batch_job_id": _batch_job_id(),
         "method": spec.method,
         "noisy": any(noise_model is not None for noise_model, _, _ in groups),
     }

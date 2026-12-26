@@ -313,6 +313,9 @@ def test_execute_records_the_engine_that_ran():
     assert ctx.engine_info["device"] == "GPU"
     assert ctx.engine_info["precision"] == "single"
     assert "hostname" not in ctx.engine_info
+    # what the process that ran the circuits said about itself comes along, its host name does not
+    assert ctx.engine_info["qiskit_version"] == qiskit.__version__
+    assert "batch_job_id" in ctx.engine_info
 
 
 def test_larger_batches_keep_order_seeds_and_accounting(recorder):
@@ -349,6 +352,26 @@ def test_cancellation_between_batches_stops_the_rest():
             ctx.execute(circuits(6))
     assert [circuit.name for circuit in engine.circuits] == ["c0", "c1"]
     assert ctx.usage["circuits"] == 2 and ctx.usage["shots"] == 20
+
+
+def test_cancellation_during_the_last_batch_is_noticed():
+    """A run cancelled while its last batch computes stops there instead of going on to its next stage."""
+    with fake_engine(name_as_counts) as engine:
+        ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=3), limits=limits(1))
+        with pytest.raises(RunCancelled):
+            ctx.execute(circuits(3))
+    assert [circuit.name for circuit in engine.circuits] == ["c0", "c1", "c2"]
+    # the batch did run, and is accounted for
+    assert ctx.usage["circuits"] == 3 and ctx.usage["shots"] == 30
+    assert ctx.in_flight_keys() == []
+
+
+def test_cancellation_during_the_only_batch_is_noticed():
+    with fake_engine() as engine:
+        ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=1))
+        with pytest.raises(RunCancelled):
+            ctx.execute(circuits(1))
+    assert len(engine.calls) == 1 and ctx.usage["circuits"] == 1
 
 
 def test_execute_refuses_to_exceed_max_circuits():
@@ -444,9 +467,8 @@ def gathering(expected: int):
             state["now"] += 1
             state["peak"] = max(state["peak"], state["now"])
             changed.notify_all()
-            changed.wait_for(lambda: state["peak"] >= expected, timeout=3)
-        time.sleep(0.02)
-        with changed:
+            # generous: it only runs out if the batches do not overlap at all
+            changed.wait_for(lambda: state["peak"] >= expected, timeout=60)
             state["now"] -= 1
         return name_as_counts(circuit, shots, seed)
 
@@ -489,15 +511,34 @@ def test_flow_cancellation_before_submitting(prefect_harness):
 
 
 def test_flow_cancellation_between_batches(prefect_harness):
-    with fake_engine(name_as_counts, delay=0.05) as engine:
+    # Neither of the first two batches returns before both are in the engine. So by the time
+    # execute() gets a batch back, the flag (two engine calls) is up, and it submits no third.
+    both_computing = threading.Barrier(2, timeout=60)
+
+    def counts(circuit, shots, seed):
+        both_computing.wait()
+        return name_as_counts(circuit, shots, seed)
+
+    with fake_engine(counts) as engine:
         ctx = FlowContext(
             BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=2), limits=limits(max_parallel=2)
         )
         with pytest.raises(RunCancelled):
             run_in_flow(lambda: ctx.execute(circuits(8)))
-    # the two batches in flight when the flag flipped are all that ever started
-    assert len(engine.calls) == 2
+    # the two batches in flight when the flag flipped are all that was ever submitted
+    assert sorted(circuit.name for circuit in engine.circuits) == ["c0", "c1"]
     assert ctx.usage["circuits"] <= 2
+
+
+def test_flow_cancellation_during_the_last_batch(prefect_harness):
+    with fake_engine(name_as_counts) as engine:
+        ctx = FlowContext(
+            BackendSpec(), shots=10, is_cancelled=Switch(engine, after_calls=4), limits=limits(max_parallel=1)
+        )
+        with pytest.raises(RunCancelled):
+            run_in_flow(lambda: ctx.execute(circuits(4)))
+    # the flag flipped while the last batch, alone in flight, was computing
+    assert len(engine.calls) == 4 and ctx.usage["circuits"] == 4
 
 
 def test_flow_cancellation_while_a_batch_is_running_does_not_wait_for_it(prefect_harness):
@@ -870,3 +911,169 @@ def test_keys_can_be_read_from_another_thread_while_execute_runs():
         stop.set()
         thread.join(timeout=10)
     assert len(counts) == 300 and not problems
+
+
+# --- what is guaranteed once a run is cancelled: a batch not yet submitted is never submitted -----------
+
+
+class WatchedLock:
+    """Wraps the context's lock and says when a thread arrives to find it taken."""
+
+    def __init__(self, lock) -> None:
+        self._lock = lock
+        self.contended = threading.Event()
+
+    def __enter__(self) -> "WatchedLock":
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._lock.release()
+
+
+def test_nothing_is_submitted_after_cancel_in_flight_lands_between_two_submissions():
+    """Four batches fit the window, and the cancellation arrives right after the first was handed over."""
+    held = threading.Event()  # never set: a batch that was submitted stays out
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    runner = FakeRunner(release=held).install(ctx)
+    cancelled_with: list[int] = []
+
+    def another_party_cancels_now() -> bool:
+        # Called by execute in its own thread, so this is an exact point in its progress: the first
+        # time it looks with a batch out, somebody else cancels the in-flight batches.
+        if runner.futures and not cancelled_with:
+            cancelled_with.append(len(runner.futures))
+            ctx.cancel_in_flight()
+        return False  # the caller's own flag never turns true
+
+    ctx.is_cancelled = another_party_cancels_now
+    with pytest.raises(RunCancelled):
+        ctx.execute(circuits(8))
+
+    assert cancelled_with == [1]
+    assert len(runner.futures) == 1, "a batch was handed to the task runner after cancel_in_flight() had returned"
+    assert runner.futures[0].wrapped_future.cancel_calls >= 1
+    assert ctx.in_flight_keys() == [] and ctx.usage["circuits"] == 0
+
+
+def test_nothing_is_submitted_once_is_cancelled_has_been_seen_true():
+    held = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    runner = FakeRunner(release=held).install(ctx)
+    ctx.is_cancelled = lambda: len(runner.futures) >= 2  # turns true once two batches are out
+
+    with pytest.raises(RunCancelled):
+        ctx.execute(circuits(8))
+
+    assert len(runner.futures) == 2, "a batch was submitted although is_cancelled() was already true"
+    assert [future.wrapped_future.cancel_calls for future in runner.futures] == [1, 1]
+    assert ctx.in_flight_keys() == []
+
+
+def test_a_submission_in_progress_when_cancel_in_flight_is_called_is_cancelled_with_the_rest():
+    """cancel_in_flight() called in the middle of a submission waits for it, then cancels it like the others."""
+    held = threading.Event()
+    in_second_submission = threading.Event()
+    let_it_finish = threading.Event()
+    cancel_returned = threading.Event()
+    submitted_after_cancel_returned: list[str] = []
+    cancel_calls_when_cancel_returned: list[int] = []
+
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    lock = ctx._lock = WatchedLock(ctx._lock)
+    runner = FakeRunner(release=held)
+
+    def submit(spec, batch, shots):
+        if cancel_returned.is_set():
+            submitted_after_cancel_returned.append(batch[0].name)
+        if batch[0].name == "c1":
+            in_second_submission.set()
+            assert let_it_finish.wait(timeout=30)
+        return runner.submit(spec, batch, shots)
+
+    ctx._submitter = lambda: submit
+
+    def cancel():
+        ctx.cancel_in_flight()
+        cancel_calls_when_cancel_returned.extend(future.wrapped_future.cancel_calls for future in runner.futures)
+        cancel_returned.set()
+
+    running, box = in_thread(lambda: ctx.execute(circuits(8)))
+    assert in_second_submission.wait(timeout=30)  # execute is inside submit() for the second batch
+    canceller = threading.Thread(target=cancel, daemon=True)
+    canceller.start()
+    assert lock.contended.wait(timeout=30)  # cancel_in_flight() has arrived and is waiting its turn
+    assert not cancel_returned.is_set()
+    let_it_finish.set()
+    canceller.join(timeout=30)
+    running.join(timeout=30)
+
+    assert not canceller.is_alive() and not running.is_alive()
+    assert isinstance(box.get("error"), RunCancelled)
+    # every batch that existed when cancel_in_flight() returned had been asked to cancel by it,
+    # the one whose submission it had to wait for included
+    assert len(cancel_calls_when_cancel_returned) >= 2
+    assert all(calls >= 1 for calls in cancel_calls_when_cancel_returned)
+    # and from then on nothing was submitted
+    assert submitted_after_cancel_returned == []
+    assert len(runner.futures) == len(cancel_calls_when_cancel_returned) <= 4
+    assert ctx.in_flight_keys() == []
+
+
+def test_cancelling_from_inside_a_submission_cancels_that_batch_too():
+    """The same thread may come back in, for instance from a hook of the task runner: it must not deadlock."""
+    held = threading.Event()
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    runner = FakeRunner(release=held)
+
+    def submit(spec, batch, shots):
+        future = runner.submit(spec, batch, shots)
+        if batch[0].name == "c1":
+            ctx.cancel_in_flight()
+        return future
+
+    ctx._submitter = lambda: submit
+    thread, box = in_thread(lambda: ctx.execute(circuits(8)))
+    thread.join(timeout=30)
+
+    assert not thread.is_alive(), "cancel_in_flight() from inside a submission deadlocked"
+    assert isinstance(box.get("error"), RunCancelled)
+    assert len(runner.futures) == 2
+    assert all(future.wrapped_future.cancel_calls >= 1 for future in runner.futures)
+
+
+def test_outside_a_flow_no_batch_starts_after_cancel_in_flight():
+    """Without a flow the batches run in the calling thread: the one computing finishes, the next never starts."""
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+
+    def cancel_while_computing(circuit, shots, seed):
+        ctx.cancel_in_flight()
+        return {"0": shots}
+
+    with fake_engine(cancel_while_computing) as engine, pytest.raises(RunCancelled):
+        ctx.execute(circuits(8))
+    assert [circuit.name for circuit in engine.circuits] == ["c0"]
+
+
+def test_cancel_in_flight_does_not_wait_for_a_batch_computing_in_the_calling_thread():
+    """Outside a flow a batch computes inside execute(); cancelling from another thread must not block on it."""
+    computing = threading.Event()
+    finish = threading.Event()
+
+    def slow(circuit, shots, seed):
+        computing.set()
+        assert finish.wait(timeout=30)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    with fake_engine(slow) as engine:
+        thread, box = in_thread(lambda: ctx.execute(circuits(8)))
+        assert computing.wait(timeout=30)
+        ctx.cancel_in_flight()  # returns although the first batch is still computing
+        assert ctx.in_flight_keys() == []
+        finish.set()
+        thread.join(timeout=30)
+    assert isinstance(box.get("error"), RunCancelled)
+    assert [circuit.name for circuit in engine.circuits] == ["c0"]

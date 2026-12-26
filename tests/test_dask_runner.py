@@ -20,8 +20,6 @@ from qbitbridge.algorithms.registry import get_algorithm
 
 pytest.importorskip("qiskit")
 pytest.importorskip("prefect_dask")
-from typing import Self
-
 from qiskit import QuantumCircuit
 
 
@@ -74,36 +72,36 @@ def run_in_flow(body, task_runner):
         BODY.clear()
 
 
-class KeyWatcher:
-    """Polls ``ctx.in_flight_keys()`` from another thread and keeps every key it saw."""
+class SubmissionLog:
+    """Notes every batch the context hands to the task runner, in order.
 
-    def __init__(self, ctx: FlowContext, on_first_keys=None) -> None:
-        self.ctx = ctx
-        self.seen: list = []
-        self.problems: list = []
-        self._on_first_keys = on_first_keys
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._watch, daemon=True)
+    It wraps the context's own way of submitting, so the real Prefect task and the real Dask client
+    are still what runs. ``out[n]`` is set once ``n`` batches have been handed over, which lets a
+    test wait for an exact point in ``execute`` instead of guessing at it with a sleep.
+    """
 
-    def _watch(self) -> None:
-        while not self._stop.is_set():
-            try:
-                keys = self.ctx.in_flight_keys()
-            except BaseException as error:
-                self.problems.append(error)
-                return
-            if keys and not self.seen and self._on_first_keys is not None:
-                self._on_first_keys()
-            self.seen.extend(key for key in keys if key not in self.seen)
-            time.sleep(0.002)
+    def __init__(self, ctx: FlowContext, announce: tuple[int, ...] = ()) -> None:
+        self.names: list[str] = []
+        self.after_cancel: list[str] = []
+        self.cancel_returned = threading.Event()
+        self.out = {count: threading.Event() for count in announce}
+        real_submitter = ctx._submitter
 
-    def __enter__(self) -> Self:
-        self._thread.start()
-        return self
+        def submitter():
+            submit = real_submitter()
 
-    def __exit__(self, *exc_info) -> None:
-        self._stop.set()
-        self._thread.join(timeout=10)
+            def logged(spec, batch, shots):
+                if self.cancel_returned.is_set():
+                    self.after_cancel.extend(circuit.name for circuit in batch)
+                future = submit(spec, batch, shots)
+                self.names.extend(circuit.name for circuit in batch)
+                if len(self.names) in self.out:
+                    self.out[len(self.names)].set()
+                return future
+
+            return logged
+
+        ctx._submitter = submitter
 
 
 # --- what travels to a worker must pickle -------------------------------------------------------------
@@ -140,11 +138,14 @@ def test_the_task_does_not_cache_or_persist():
 
 def test_dask_execute_returns_counts_in_order_with_seeds_and_usage(prefect_harness):
     ctx = FlowContext(BackendSpec(seed=40), shots=25, limits=limits(max_parallel=4))
+    keys_while_computing: list[list[str]] = []
 
     def counts(circuit, shots, seed):
+        # asked from the worker, while this very batch is computing: it is out, and not finished
+        keys_while_computing.append(ctx.in_flight_keys())
         return {format(int(circuit.name[1:]), "03b"): seed}
 
-    with fake_engine(counts) as engine, KeyWatcher(ctx) as watcher:
+    with fake_engine(counts) as engine:
         result = run_in_flow(lambda: ctx.execute(circuits(6)), in_process_dask_runner())
 
     assert result == [{format(index, "03b"): 40 + index} for index in range(6)]
@@ -152,8 +153,9 @@ def test_dask_execute_returns_counts_in_order_with_seeds_and_usage(prefect_harne
     assert len(engine.calls) == 6
     assert ctx.engine_info["id"] == "aer"
     # the batches were Dask tasks: their keys were visible while they were out, and are gone now
-    assert not watcher.problems
-    assert watcher.seen and all(isinstance(key, str) and key for key in watcher.seen)
+    assert len(keys_while_computing) == 6
+    for keys in keys_while_computing:
+        assert 1 <= len(keys) <= 4 and all(isinstance(key, str) and key for key in keys)
     assert ctx.in_flight_keys() == []
 
 
@@ -162,13 +164,13 @@ def test_dask_execute_keeps_at_most_max_parallel_batches_out(prefect_harness):
     most_out = []
 
     def counts(circuit, shots, seed):
-        most_out.append(len(ctx._in_flight))
-        time.sleep(0.02)
+        with ctx._lock:
+            most_out.append(len(ctx._in_flight))
         return {"0": shots}
 
     with fake_engine(counts):
         run_in_flow(lambda: ctx.execute(circuits(6)), in_process_dask_runner())
-    assert max(most_out) <= 2
+    assert len(most_out) == 6 and all(1 <= out <= 2 for out in most_out)
 
 
 def test_dask_engine_error_keeps_its_type_and_fields(prefect_harness):
@@ -191,15 +193,39 @@ def test_dask_engine_error_keeps_its_type_and_fields(prefect_harness):
     assert ctx.in_flight_keys() == []
 
 
-def test_dask_cancel_in_flight_stops_execute_promptly_and_queued_batches_never_start(prefect_harness):
+@pytest.mark.parametrize("how", ["cancel_in_flight", "is_cancelled"])
+def test_dask_cancelled_run_raises_promptly_and_submits_nothing_more(prefect_harness, how):
+    """Four batches are with Dask and the first is computing when the run is cancelled.
+
+    Guaranteed, and asserted: execute() raises without waiting for the computing batch, and the four
+    batches it had not submitted yet never are, so they cannot reach the engine. Not guaranteed, and
+    not asserted: that the three queued batches stay unstarted. Dask cancels them, but it had
+    already dispatched them to the worker, and one may start there before its cancellation arrives.
+    """
+    first_is_computing = threading.Event()
     release = threading.Event()
+    cancelled = threading.Event()
     noticed_after: list[float] = []
+    seen: dict = {}
 
     def held(circuit, shots, seed):
-        release.wait(timeout=60)  # the batch that is computing cannot be interrupted
+        first_is_computing.set()
+        release.wait(timeout=60)  # a batch that is computing cannot be interrupted
         return {"0": shots}
 
-    ctx = FlowContext(BackendSpec(), shots=10, limits=limits(max_parallel=4))
+    ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=cancelled.is_set, limits=limits(max_parallel=4))
+    log = SubmissionLog(ctx, announce=(4,))
+
+    def cancel_once_the_window_is_full_and_the_first_batch_computes():
+        # Both are events of the run itself, so the cancellation lands at one exact point: four
+        # batches handed over, execute() waiting for the first of them, which is in the engine.
+        seen["ready"] = first_is_computing.wait(timeout=60) and log.out[4].wait(timeout=60)
+        seen["keys"] = ctx.in_flight_keys()
+        if how == "cancel_in_flight":
+            ctx.cancel_in_flight()
+        else:
+            cancelled.set()
+        log.cancel_returned.set()
 
     def body():
         started = time.monotonic()
@@ -211,14 +237,24 @@ def test_dask_cancel_in_flight_stops_execute_promptly_and_queued_batches_never_s
         finally:
             release.set()
 
-    with fake_engine(held) as engine, KeyWatcher(ctx, on_first_keys=ctx.cancel_in_flight) as watcher:
-        with pytest.raises(RunCancelled):
-            run_in_flow(body, in_process_dask_runner())
+    canceller = threading.Thread(target=cancel_once_the_window_is_full_and_the_first_batch_computes, daemon=True)
+    canceller.start()
+    with fake_engine(held) as engine, pytest.raises(RunCancelled):
+        run_in_flow(body, in_process_dask_runner())
+    canceller.join(timeout=60)
 
-    assert not watcher.problems and watcher.seen
+    assert not canceller.is_alive() and seen["ready"]
+    # the four batches were Dask tasks, none finished, when the cancellation landed
+    assert len(seen["keys"]) == 4 and all(isinstance(key, str) and key for key in seen["keys"])
+    # execute() gave up while the first batch was still held; that batch's 60 s never ran out
     assert noticed_after and noticed_after[0] < 30
-    # one worker thread: at most the batch it had already picked up ever reached the engine
-    assert len(engine.calls) <= 1
+    # by construction: nothing was submitted after the cancellation
+    assert log.names == ["c0", "c1", "c2", "c3"]
+    assert log.after_cancel == []
+    # so only those four can have reached the engine. The computing one did; whether a queued one
+    # still started is up to Dask, and either outcome is correct.
+    reached = [circuit.name for circuit in engine.circuits]
+    assert 1 <= len(reached) <= 4 and set(reached) <= {"c0", "c1", "c2", "c3"}
     assert ctx.usage["circuits"] == 0
     assert ctx.in_flight_keys() == []
 
@@ -248,14 +284,22 @@ def test_grover_range_through_a_dask_worker_process(prefect_harness, sim_spec, r
 
     shots = 1000
     spec = get_algorithm("grover")
-    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=31), shots=shots, reporter=recorder)
-    with KeyWatcher(ctx) as watcher:
-        outputs = run_algorithm(
-            "grover",
-            {"num_qubits": 3, "marked": ["011"], "iterations": {"min": 1, "max": 4}},
-            ctx,
-            task_runner=one_worker_dask_runner(),
-        )
+    keys_seen: list[str] = []
+
+    def never_cancelled() -> bool:
+        # execute() asks before every submission, in its own thread: a look at what is out so far
+        keys_seen.extend(ctx.in_flight_keys())
+        return False
+
+    ctx = FlowContext(
+        backend=dataclasses.replace(sim_spec, seed=31), shots=shots, reporter=recorder, is_cancelled=never_cancelled
+    )
+    outputs = run_algorithm(
+        "grover",
+        {"num_qubits": 3, "marked": ["011"], "iterations": {"min": 1, "max": 4}},
+        ctx,
+        task_runner=one_worker_dask_runner(),
+    )
 
     for output in spec.outputs:
         validate_output(output, outputs[output.key])
@@ -269,28 +313,49 @@ def test_grover_range_through_a_dask_worker_process(prefect_harness, sim_spec, r
     assert ctx.usage["circuits"] == 4 and ctx.usage["shots"] == 4 * shots and ctx.usage["engine_seconds"] > 0
     assert ctx.engine_info["id"] == sim_spec.engine
     assert [step[3] for step in recorder.steps] == ["completed"] * 3
-    assert not watcher.problems
-    assert watcher.seen and all(isinstance(key, str) and key for key in watcher.seen)
+    # Whatever was out when execute() looked had a Dask key. How much was still out at those
+    # moments depends on how fast the worker is, so no number of keys is asserted.
+    assert all(isinstance(key, str) and key for key in keys_seen)
     assert ctx.in_flight_keys() == []
 
 
 @pytest.mark.sim
 @pytest.mark.slow
 def test_cancelling_a_run_on_a_dask_worker_process(prefect_harness, sim_spec, recorder):
+    """The run is cancelled, from its own reporter, the moment its first batch has come back.
+
+    At that point the other batches of the first window are with Dask, on a worker process that
+    runs one at a time. Guaranteed, and asserted: the run stops as cancelled, exactly one batch is
+    counted, and nothing more is submitted. Whether the batches still with Dask start before their
+    cancellation reaches the worker is not guaranteed, and is not asserted.
+    """
     from qbitbridge.algorithms.runner import run_algorithm
 
-    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=32), shots=200, reporter=recorder)
+    keys_at_cancel: list[list[str]] = []
+
+    class CancelAfterTheFirstBatch(type(recorder)):
+        def step_updated(self, seq, detail):
+            super().step_updated(seq, detail)
+            if detail.get("circuits_done") == 1:
+                keys_at_cancel.append(ctx.in_flight_keys())
+                ctx.cancel_in_flight()
+
+    reporter = CancelAfterTheFirstBatch()
+    ctx = FlowContext(backend=dataclasses.replace(sim_spec, seed=32), shots=200, reporter=reporter)
+    log = SubmissionLog(ctx)
     started = time.monotonic()
-    with KeyWatcher(ctx, on_first_keys=ctx.cancel_in_flight) as watcher:
-        with pytest.raises(RunCancelled):
-            run_algorithm(
-                "grover",
-                {"num_qubits": 3, "marked": ["011"], "iterations": {"min": 1, "max": 24}},
-                ctx,
-                task_runner=one_worker_dask_runner(),
-            )
-    assert not watcher.problems and watcher.seen
+    with pytest.raises(RunCancelled):
+        run_algorithm(
+            "grover",
+            {"num_qubits": 3, "marked": ["011"], "iterations": {"min": 1, "max": 24}},
+            ctx,
+            task_runner=one_worker_dask_runner(),
+        )
     assert time.monotonic() - started < 300
-    assert ctx.usage["circuits"] < 24
-    assert recorder.steps[-1] == (2, "run", "circuits", "cancelled")
+    assert len(keys_at_cancel) == 1 and len(keys_at_cancel[0]) <= 7
+    assert all(isinstance(key, str) and key for key in keys_at_cancel[0])
+    # the first window of eight was out; the sixteen batches behind it were never submitted
+    assert len(log.names) == 8
+    assert ctx.usage["circuits"] == 1
+    assert reporter.steps[-1] == (2, "run", "circuits", "cancelled")
     assert ctx.in_flight_keys() == []

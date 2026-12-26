@@ -171,8 +171,9 @@ class FlowContext:
         is_cancelled: returns True once the run should stop.
         limits: the limits in effect; None means the template's own.
         usage: ``{"circuits": int, "shots": int, "engine_seconds": float}``, kept up to date by :meth:`execute`.
-        engine_info: what the engine said about itself the last time :meth:`execute` ran something:
-            ``{"id", "version", "device", "precision", ...}``. Empty until then.
+        engine_info: what the engine, and the process it ran in, said the last time :meth:`execute`
+            ran something: ``{"id", "version", "device", "precision", "qiskit_version",
+            "batch_job_id", ...}``. Empty until then.
         flow_run_id: the id of the Prefect flow run that executes this run, as a string. None until
             ``run_algorithm`` has started the flow; it is set before the template's first step, so
             a reporter can read it as soon as it is called.
@@ -194,7 +195,7 @@ class FlowContext:
     _deadline: float | None = field(default=None, init=False, repr=False)
     # batches submitted by execute() and not yet collected, oldest first: (index of first circuit, future)
     _in_flight: deque = field(default_factory=deque, init=False, repr=False, compare=False)
-    _lock: Any = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _stop: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
 
     # seconds between looks at the cancellation flag while a batch is running
@@ -304,9 +305,13 @@ class FlowContext:
         batches run one after another in the calling thread. Circuit number ``n`` of the run,
         counting from 0 across calls, runs with seed ``backend.seed + n`` when a seed is set.
 
-        Cancellation is checked before anything is submitted, between batches, and while a batch is
-        awaited, so a cancelled run raises without waiting for batches that are still running.
-        ``usage`` is updated as each batch returns.
+        Cancellation is looked for before every batch is submitted, while a batch is awaited, and
+        after every batch, the last one included. Once it is seen, no further batch is submitted,
+        :class:`RunCancelled` is raised without waiting for the batches that are out, and those
+        batches are asked to cancel on the way. A cancelled run never returns counts to carry on
+        with. ``usage`` is updated as each batch returns, so it also counts a batch that finished
+        just as the run was cancelled. What can still happen to batches already submitted is
+        described under :meth:`cancel_in_flight`.
 
         Args:
             circuits: the circuits, each with its measurements.
@@ -364,16 +369,19 @@ class FlowContext:
                     collect()
                     self.check_cancelled()
                     self._check_budget()
+                # Before every submission, not only when the window is full: once the run is seen
+                # to be cancelled, no further batch may be handed over.
+                self.check_cancelled()
                 spec = self.backend
                 if spec.seed is not None:
                     spec = replace(spec, seed=spec.seed + first + start)
-                future = submit(spec, circuits[start : start + size], shots)
-                with self._lock:
-                    self._in_flight.append((start, future))
+                self._submit_batch(submit, start, spec, circuits[start : start + size], shots)
             while self._in_flight:
                 collect()
+                # After the last batch as well: a run cancelled while that batch was computing must
+                # stop here, not hand its counts on to the stage that follows.
+                self.check_cancelled()
                 if self._in_flight:
-                    self.check_cancelled()
                     self._check_budget()
         except BaseException:
             # whatever went wrong, nothing this call submitted is wanted any more
@@ -411,19 +419,32 @@ class FlowContext:
         return keys
 
     def cancel_in_flight(self) -> None:
-        """Cancel the batches :meth:`execute` has submitted, so that nothing still queued starts.
+        """Cancel the batches :meth:`execute` has submitted, and submit no more.
 
-        Best effort, and it never raises. A task that is already computing is not interrupted by
-        this: Dask cannot interrupt a running task. Stopping it means stopping its worker, which is
-        the business of whoever owns the cluster (see :meth:`in_flight_keys`).
+        It never raises, and it may be called from another thread. The run counts as cancelled from
+        here on: an :meth:`execute` that is waiting raises :class:`RunCancelled` promptly instead of
+        waiting for its batches, and later steps do not start.
 
-        The run counts as cancelled from here on: an :meth:`execute` that is waiting raises
-        :class:`RunCancelled` promptly instead of waiting for the cancelled batches, and later
-        steps do not start. Safe to call from another thread.
+        What this guarantees, and what it only attempts, once it has returned:
+
+        * A batch that had not been submitted is never submitted. This holds by construction: the
+          flag is set, and every submission is made, under one lock, so a submission that was under
+          way is waited for and then cancelled with the rest, and none begins afterwards.
+        * Every batch that had been submitted has been asked to cancel. Whether that stops one that
+          has not started is **best effort**: a task the Dask scheduler still holds will not start,
+          but one it had already dispatched to a worker, waiting there behind a running task, may
+          still start if the worker reaches it before the cancellation does.
+        * A batch that is already computing is not interrupted: Dask cannot interrupt a running
+          task. It runs to its end.
+
+        So after this call a queued batch may still start, and a running one keeps running; their
+        results are discarded, never returned and never counted in ``usage``. Compute is stopped
+        for certain only by stopping the workers, which is the business of whoever owns the cluster
+        (:meth:`in_flight_keys` says which tasks are out).
         """
         try:
-            self._stop.set()
             with self._lock:
+                self._stop.set()
                 futures = [future for _, future in self._in_flight]
             for future in futures:
                 _cancel(future)
@@ -431,6 +452,35 @@ class FlowContext:
             logger.debug("cancelling in-flight batches failed: %s", error)
 
     # --- internals of execute ------------------------------------------------------------------
+
+    def _submit_batch(self, submit: Callable[..., Any], start: int, spec: BackendSpec, batch: list, shots: int) -> None:
+        """Hand one batch over and record it, unless :meth:`cancel_in_flight` got there first.
+
+        The stop flag is read, the batch submitted and its future recorded under the lock in which
+        :meth:`cancel_in_flight` sets the flag and takes stock. Either this batch is recorded before
+        the cancellation looks, and is cancelled by it, or it is never submitted.
+        """
+        if submit is _run_inline:
+            # The batch computes here, in this thread, and may take long: only the decision to start
+            # it is taken under the lock, so that other threads are not kept waiting for it.
+            with self._lock:
+                if self._stop.is_set():
+                    raise RunCancelled("the run was cancelled")
+            future = submit(spec, batch, shots)
+            with self._lock:
+                self._in_flight.append((start, future))
+            return
+        with self._lock:
+            if self._stop.is_set():
+                raise RunCancelled("the run was cancelled")
+            future = submit(spec, batch, shots)
+            self._in_flight.append((start, future))
+            cancelled_meanwhile = self._stop.is_set()
+        if cancelled_meanwhile:
+            # Only this thread could have set the flag while it held the lock: something reached
+            # cancel_in_flight() from inside the submission, before this batch was on record.
+            _cancel(future)
+            raise RunCancelled("the run was cancelled")
 
     def _submitter(self) -> Callable[[BackendSpec, list, int], Any]:
         """How a batch is started: through the running flow's task runner, or directly when there is none."""

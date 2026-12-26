@@ -25,13 +25,15 @@ An exception raised by the objective, for example ``RunCancelled`` from a cancel
 through :func:`minimize` unchanged.
 
 This module needs NumPy, and SciPy for ``"cobyla"`` only. It imports neither Prefect nor Qiskit.
-SciPy 1.16 or newer is assumed for ``"cobyla"``: older versions run COBYLA under a lock that is
-shared by the whole process and held for the length of an optimisation, so two optimisations in one
-process would take turns instead of running side by side.
+``"cobyla"`` needs SciPy 1.16 or newer and raises :class:`OptimizerUnavailable` on anything older:
+those versions run COBYLA under a lock that is shared by the whole process and held for the length
+of an optimisation, so two optimisations in one process would take turns instead of running side
+by side, and a process that runs several flows would stall all but one of them without a word.
 """
 
 from __future__ import annotations
 
+import re
 import math
 from typing import Any
 from dataclasses import dataclass
@@ -46,12 +48,14 @@ __all__ = [
     "FINAL_SHOTS_FACTOR",
     "MAX_FINAL_SHOTS",
     "METHODS",
+    "MIN_SCIPY_FOR_COBYLA",
     "SPSA_ALPHA",
     "SPSA_GAMMA",
     "SPSA_LEARNING_RATE",
     "SPSA_PERTURBATION",
     "SPSA_STABILITY_FRACTION",
     "OptimizeResult",
+    "OptimizerUnavailable",
     "final_shots",
     "minimize",
     "spsa_gains",
@@ -61,6 +65,10 @@ METHODS: tuple[str, ...] = ("cobyla", "spsa")
 
 # Points the objective is asked for in one iteration; a caller multiplies its circuits per point by this.
 EVALUATIONS_PER_ITERATION: dict[str, int] = {"cobyla": 1, "spsa": 2}
+
+# The oldest SciPy whose COBYLA does not hold a process-wide lock while it runs. The same floor is
+# declared for the package in pyproject.toml.
+MIN_SCIPY_FOR_COBYLA: tuple[int, int] = (1, 16)
 
 # COBYLA's trust region: the size of its first steps, and the size at which it stops. The parameters
 # of the templates are angles in radians, and an objective estimated from counts cannot tell angles
@@ -122,8 +130,37 @@ class OptimizeResult:
     method: str
 
 
+class OptimizerUnavailable(RuntimeError):
+    """The method cannot run in this environment; the message says why and what to do about it."""
+
+
 class _CapReached(Exception):
     """Raised inside the objective handed to SciPy to stop it at the iteration cap."""
+
+
+def _release_of(version: str) -> tuple[int, int] | None:
+    """``(major, minor)`` of a version string such as ``"1.16.0rc1"``; None when it does not start that way."""
+    match = re.match(r"\s*(\d+)\.(\d+)", str(version))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _require_scipy_for_cobyla() -> None:
+    """Refuse to start COBYLA on a SciPy that would run it under a process-wide lock.
+
+    Raises:
+        ImportError: SciPy is not installed.
+        OptimizerUnavailable: SciPy is older than :data:`MIN_SCIPY_FOR_COBYLA`.
+    """
+    import scipy
+
+    found = _release_of(getattr(scipy, "__version__", ""))
+    if found is not None and found < MIN_SCIPY_FOR_COBYLA:
+        floor = ".".join(str(part) for part in MIN_SCIPY_FOR_COBYLA)
+        raise OptimizerUnavailable(
+            f'the "cobyla" optimiser needs SciPy {floor} or newer; SciPy {scipy.__version__} is installed. '
+            "Older versions hold one lock for the whole process while COBYLA runs, so every other "
+            'optimisation in the process would wait for this one. Upgrade SciPy, or use method "spsa".'
+        )
 
 
 def _values(objective: Objective, points: list[np.ndarray]) -> list[float]:
@@ -165,6 +202,7 @@ def final_shots(shots: int) -> int:
 def _cobyla(
     objective: Objective, x0: np.ndarray, max_iterations: int, callback: Callback | None, options: Mapping[str, Any]
 ) -> OptimizeResult:
+    _require_scipy_for_cobyla()
     from scipy.optimize import minimize as scipy_minimize
 
     points: list[np.ndarray] = []
@@ -280,6 +318,9 @@ def minimize(
     Raises:
         ValueError: unknown method, ``max_iterations`` below 1, an empty or non-finite ``x0``, or an
             objective that returns the wrong number of values or a value that is not finite.
+        OptimizerUnavailable: ``"cobyla"`` was asked for and the installed SciPy is older than 1.16.
+            Nothing has been evaluated when this is raised.
+        ImportError: ``"cobyla"`` was asked for and SciPy is not installed.
     """
     if method not in METHODS:
         raise ValueError(f"unknown optimiser {method!r}; the methods are: {', '.join(METHODS)}")

@@ -116,6 +116,32 @@ def test_run_result_fields_match_the_contract():
     ]
 
 
+def test_metadata_says_which_qiskit_ran_the_circuits_and_in_which_batch_job(monkeypatch):
+    """The process that ran the circuits reports on itself: a driver cannot know a worker's versions."""
+    monkeypatch.setenv("SLURM_JOB_ID", "4217")
+    with fake_engine():
+        metadata = run_circuits(BackendSpec(), [bell()], shots=10).metadata
+    assert metadata["qiskit_version"] == qiskit.__version__
+    assert metadata["batch_job_id"] == "4217"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_outside_a_batch_job_there_is_no_batch_job_id(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    else:
+        monkeypatch.setenv("SLURM_JOB_ID", value)
+    with fake_engine():
+        assert run_circuits(BackendSpec(), [bell()], shots=10).metadata["batch_job_id"] is None
+
+
+def test_the_facts_about_the_process_are_reported_even_when_nothing_ran(monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "4218")
+    with fake_engine():
+        metadata = run_circuits(BackendSpec(), [], shots=10).metadata
+    assert (metadata["qiskit_version"], metadata["batch_job_id"]) == (qiskit.__version__, "4218")
+
+
 def test_precision_reports_what_was_asked_for():
     with fake_engine():
         result = run_circuits(BackendSpec(precision="single", device="GPU"), [bell()], shots=10)
@@ -388,6 +414,138 @@ def test_run_result_survives_pickling():
     assert pickle.loads(pickle.dumps(result)) == result
 
 
+# --- counts keys: full width, declared order ------------------------------------------------------
+
+
+def loose_bits_circuit(name: str = "loose") -> QuantumCircuit:
+    """Three classical bits in declared order: a register ``c`` of two, then one bit in no register."""
+    from qiskit.circuit import Clbit, QuantumRegister, ClassicalRegister
+
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), ClassicalRegister(2, "c"), [Clbit()], name=name)
+    circuit.x(2)
+    circuit.measure([0, 1, 2], [0, 1, 2])
+    return circuit
+
+
+def qiskit_result(circuits: list, raw_counts: list[dict]) -> object:
+    """A genuine ``qiskit.result.Result`` holding ``raw_counts`` (hexadecimal keys), built by hand.
+
+    Its headers are the ones an engine writes for these circuits: the sizes of the classical registers
+    and the number of classical bits. Nothing is simulated.
+    """
+    from qiskit.result import Result
+
+    return Result.from_dict(
+        {
+            "backend_name": "by-hand",
+            "backend_version": "0",
+            "qobj_id": "by-hand",
+            "job_id": "by-hand",
+            "success": True,
+            "results": [
+                {
+                    "shots": sum(counts.values()),
+                    "success": True,
+                    "data": {"counts": dict(counts)},
+                    "header": {
+                        "name": circuit.name,
+                        "creg_sizes": [[register.name, register.size] for register in circuit.cregs],
+                        "memory_slots": circuit.num_clbits,
+                    },
+                }
+                for circuit, counts in zip(circuits, raw_counts)
+            ],
+        }
+    )
+
+
+class ByHandBackend:
+    """An engine that answers every circuit with a ``qiskit.result.Result`` built by hand."""
+
+    backend_version = "by-hand"
+
+    def __init__(self, raw_counts: dict) -> None:
+        self._raw_counts = raw_counts
+
+    def run(self, run_input, shots=1024, **options):
+        circuits = list(run_input) if isinstance(run_input, (list, tuple)) else [run_input]
+        result = qiskit_result(circuits, [self._raw_counts] * len(circuits))
+        return types.SimpleNamespace(result=lambda: result)
+
+
+def test_qiskit_itself_cuts_the_keys_of_a_circuit_with_loose_bits():
+    """What run_circuits has to make up for: the formatted keys lose a bit, and not even the loose one."""
+    circuit = loose_bits_circuit()
+    # bit 2 (the loose one) is 1, the register reads 01: memory 0b101
+    formatted = qiskit_result([circuit], [{"0x5": 100}]).get_counts(0)
+    assert formatted == {"10": 100}
+
+
+@pytest.mark.parametrize(
+    "counts, width, expected",
+    [
+        ({"0x5": 60, "0x2": 40}, 3, {"101": 60, "010": 40}),  # hexadecimal, as engines store them
+        ({"0x0": 7}, 4, {"0000": 7}),
+        ({5: 60, 0: 40}, 3, {"101": 60, "000": 40}),  # integers
+        ({"1 01": 9}, 3, {"101": 9}),  # Qiskit's space between registers
+        ({"1": 9}, 3, {"001": 9}),  # short keys are padded on the left
+        ({"101": 3}, 3, {"101": 3}),  # already right
+        ({"0x5": 2, "101": 3, "1 01": 4}, 3, {"101": 9}),  # keys that turn out equal are added up
+        ({"0101": 5}, 1, {"0101": 5}),  # a key wider than the circuit is left as it is
+        ({}, 3, {}),
+    ],
+)
+def test_normalise_counts(counts, width, expected):
+    from qbitbridge.sim.run import normalise_counts
+
+    normalised = normalise_counts(counts, width)
+    assert normalised == expected
+    assert all(type(key) is str and type(value) is int for key, value in normalised.items())
+
+
+def test_normalise_counts_refuses_a_key_that_is_not_a_bitstring():
+    from qbitbridge.sim.run import normalise_counts
+
+    with pytest.raises(ValueError, match="not a bitstring"):
+        normalise_counts({"0b12": 1}, 3)
+
+
+def test_a_circuit_with_loose_bits_gets_full_width_keys_in_declared_order(monkeypatch):
+    from qbitbridge.sim import engines
+
+    circuit = loose_bits_circuit()
+    monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x5": 60, "0x4": 40}))
+    result = run_circuits(BackendSpec(), [circuit, loose_bits_circuit("again")], shots=100)
+    # three characters each; the leftmost is the bit declared last, the loose one
+    assert result.counts == [{"101": 60, "100": 40}, {"101": 60, "100": 40}]
+
+
+def test_registers_no_longer_put_spaces_in_the_keys(monkeypatch):
+    from qiskit.circuit import QuantumRegister, ClassicalRegister
+
+    from qbitbridge.sim import engines
+
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), ClassicalRegister(2, "low"), ClassicalRegister(1, "high"))
+    circuit.measure([0, 1, 2], [0, 1, 2])
+    monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x6": 10}))
+    assert qiskit_result([circuit], [{"0x6": 10}]).get_counts(0) == {"1 10": 10}
+    assert run_circuits(BackendSpec(), [circuit], shots=10).counts == [{"110": 10}]
+
+
+def test_seeded_aer_runs_one_circuit_per_call_and_still_gets_full_width_keys(monkeypatch):
+    from qbitbridge.sim import engines
+
+    monkeypatch.setitem(engines._FACTORIES, "aer", lambda spec: ByHandBackend({"0x4": 5}))
+    result = run_circuits(BackendSpec(seed=3), [loose_bits_circuit("a"), loose_bits_circuit("b")], shots=5)
+    assert result.counts == [{"100": 5}, {"100": 5}]
+
+
+def test_a_result_without_raw_data_is_normalised_from_its_formatted_counts():
+    """The stand-in engine has no raw data: its keys lose their spaces and are padded to the width."""
+    with fake_engine({"1 0": 4}):
+        assert run_circuits(BackendSpec(), [loose_bits_circuit()], shots=4).counts == [{"010": 4}]
+
+
 # --- the real engine (cluster only) ------------------------------------------------------------
 
 
@@ -415,6 +573,27 @@ def test_real_engine_keeps_input_order_and_bit_order(sim_spec):
     untouched.measure(range(3), range(3))
     result = run_circuits(sim_spec, [flipped, untouched, flipped], shots=100)
     assert result.counts == [{"001": 100}, {"000": 100}, {"001": 100}]
+
+
+@pytest.mark.sim
+def test_real_engine_gives_full_width_keys_when_loose_bits_sit_beside_a_register(sim_spec):
+    # x on qubit 2 only, measured into the loose bit, which is declared last: the leftmost character
+    circuit = loose_bits_circuit()
+    plain = QuantumCircuit(3, 3)
+    plain.x(2)
+    plain.measure(range(3), range(3))
+    result = run_circuits(sim_spec, [circuit, plain], shots=100)
+    assert result.counts == [{"100": 100}, {"100": 100}]
+
+
+@pytest.mark.sim
+def test_real_engine_keys_have_no_spaces_between_registers(sim_spec):
+    from qiskit.circuit import QuantumRegister, ClassicalRegister
+
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), ClassicalRegister(2, "low"), ClassicalRegister(1, "high"))
+    circuit.x(1)
+    circuit.measure([0, 1, 2], [0, 1, 2])
+    assert run_circuits(sim_spec, [circuit], shots=50).counts == [{"010": 50}]
 
 
 @pytest.mark.sim

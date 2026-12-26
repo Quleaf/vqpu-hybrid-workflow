@@ -362,6 +362,54 @@ def test_the_objective_cannot_disturb_the_optimiser_by_changing_its_points():
 # --- shots for the final point ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("version", ["1.15.3", "1.14.0", "1.9.3", "0.19.1", "1.15.0rc2"])
+def test_cobyla_refuses_to_start_on_a_scipy_that_would_serialise_the_process(monkeypatch, version):
+    """Below 1.16 SciPy runs COBYLA under one lock for the whole process: refuse, do not queue up."""
+    import scipy
+
+    monkeypatch.setattr(scipy, "__version__", version)
+    objective = NoisyQuadratic()
+    with pytest.raises(optimizers.OptimizerUnavailable) as raised:
+        minimize(objective, [0.0, 0.0, 0.0, 0.0], method="cobyla", max_iterations=5)
+    message = str(raised.value)
+    assert "1.16" in message and version in message and "spsa" in message
+    assert objective.batches == [], "nothing may be evaluated before the refusal"
+    assert isinstance(raised.value, RuntimeError)
+
+
+@pytest.mark.parametrize("version", ["1.16.0", "1.16.0rc1", "1.18.1", "2.0.0", "1.17.0.dev0+git20260101"])
+def test_cobyla_starts_on_a_scipy_new_enough(monkeypatch, version):
+    import scipy
+
+    monkeypatch.setattr(scipy, "__version__", version)
+    result = minimize(NoisyQuadratic(), [0.0, 0.0, 0.0, 0.0], method="cobyla", max_iterations=3)
+    assert result.iterations == 3
+
+
+def test_a_scipy_version_that_cannot_be_read_is_not_refused(monkeypatch):
+    """Only a version known to be too old is refused; an unusual version string is given the benefit."""
+    import scipy
+
+    monkeypatch.setattr(scipy, "__version__", "unknown")
+    assert minimize(NoisyQuadratic(), [0.0, 0.0, 0.0, 0.0], method="cobyla", max_iterations=2).iterations == 2
+
+
+def test_spsa_does_not_care_which_scipy_is_installed(monkeypatch):
+    import scipy
+
+    monkeypatch.setattr(scipy, "__version__", "1.10.0")
+    assert minimize(NoisyQuadratic(), [0.0, 0.0, 0.0, 0.0], method="spsa", max_iterations=2).iterations == 2
+
+
+def test_the_package_declares_the_scipy_floor_the_optimiser_enforces():
+    import tomllib
+    from pathlib import Path
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text())
+    floor = ".".join(str(part) for part in optimizers.MIN_SCIPY_FOR_COBYLA)
+    assert f"scipy>={floor}" in pyproject["project"]["dependencies"]
+
+
 def test_final_shots():
     assert optimizers.FINAL_SHOTS_FACTOR == 4
     assert optimizers.final_shots(1) == 4
