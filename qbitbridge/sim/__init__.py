@@ -15,7 +15,7 @@ its own:
 ``qbitbridge.sim.testing`` has a stand-in engine for tests that must not simulate.
 """
 
-from .run import RunResult, run_circuits
+from .run import RunResult, join_results, run_circuits
 from .spec import PRESERVE_GATES, BackendSpec
 from .engines import (
     ENGINE_IDS,
@@ -34,6 +34,7 @@ __all__ = [
     "EngineRunError",
     "EngineUnavailable",
     "RunResult",
+    "join_results",
     "make_backend",
     "probe_engines",
     "run_circuits",

@@ -291,8 +291,10 @@ def test_cancellation_raised_by_the_template_comes_out_as_run_cancelled(prefect_
     assert recorder.named("output") == []
 
 
-def test_cancellation_during_execute_comes_out_as_run_cancelled(prefect_harness, recorder):
+def test_cancellation_during_execute_comes_out_as_run_cancelled(prefect_harness, recorder, monkeypatch):
     import threading
+
+    monkeypatch.setattr(FlowContext, "batch_size", 1)
 
     # The template runs two batches at a time. Neither of the first two returns before both are in
     # the engine, so the flag (two engine calls) is up before execute() gets a batch back, and the
@@ -327,7 +329,8 @@ def test_any_other_error_from_the_template_comes_out_unchanged(prefect_harness, 
     assert recorder.steps[-1] == (3, "analyse", "classical", "failed")
 
 
-def test_the_run_budget_is_enforced(prefect_harness, recorder):
+def test_the_run_budget_is_enforced(prefect_harness, recorder, monkeypatch):
+    monkeypatch.setattr(FlowContext, "batch_size", 1)
     spent = Limits(max_qubits=6, max_circuits=8, max_iterations=0, max_parallel=1, max_run_seconds=0)
     with fake_engine(delay=0.02) as engine:
         with pytest.raises(LimitExceeded, match="budget"):

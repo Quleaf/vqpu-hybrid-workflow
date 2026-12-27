@@ -79,6 +79,7 @@ class Batch:
 
     Attributes:
         start: the index of its first circuit within the call of ``execute`` it belongs to.
+        size: how many circuits it holds.
         id: what its worker calls it when it reports.
         future: the future of the task runner. None once a connection of its own follows the batch.
         key: the Dask key of the batch. None when the task runner is not Dask.
@@ -89,8 +90,11 @@ class Batch:
         progress: the :class:`~qbitbridge.algorithms.progress.BatchProgress` its reporter hears of. None for a batch nobody reports on.
     """
 
-    def __init__(self, start: int = 0, on_start: Callable[[], None] | None = None, reports: bool = False) -> None:
+    def __init__(
+        self, start: int = 0, size: int = 0, on_start: Callable[[], None] | None = None, reports: bool = False
+    ) -> None:
         self.start = start
+        self.size = size
         self.id = uuid.uuid4().hex
         self.future: Any = None
         self.key: Any = None

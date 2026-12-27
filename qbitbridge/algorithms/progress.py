@@ -192,6 +192,7 @@ class BatchProgress:
                 started = begun if started is None else min(started, begun)
             self._change(
                 status="completed",
+                circuits=len(result.counts),
                 started_at=started,
                 finished_at=finished,
                 starts=max(1, self.state["starts"]),

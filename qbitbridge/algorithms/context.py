@@ -32,6 +32,22 @@ under Dask is mostly the event loop of the Dask client. What is guaranteed:
 
 How this is done is described in :mod:`qbitbridge.algorithms.progress`.
 
+How circuits are put into batches
+---------------------------------
+
+Handing a batch to a worker costs a tenth of a second or more, whatever is in it, while a small circuit
+computes in a few milliseconds. A large circuit takes minutes, and then a batch should hold nothing else, so
+that the work spreads evenly and a cancelled run stops soon. How long a circuit takes is not known
+beforehand, so two things work together (inside a flow; outside one nothing is handed over, and a batch
+is one circuit):
+
+* The circuits of a call are shared out over ``limits.max_parallel`` batches. As soon as a batch has
+  returned, and said how long a circuit takes, later ones are made to hold at least
+  :attr:`FlowContext.least_seconds` and at most :attr:`FlowContext.most_seconds` of work.
+* A worker starts no further circuit once it has been at a batch for :attr:`FlowContext.most_seconds`. It returns
+  what it has, and the rest is submitted again. So a wrong guess costs one hand-over, and large
+  circuits end up in a batch each.
+
 The time budget
 ---------------
 
@@ -126,7 +142,8 @@ class Reporter(Protocol):
     ``n``              int           number within the run, from 1, in order of submission
     ``step``           int or None   ``seq`` of the innermost step that was open when it was submitted
     ``first_circuit``  int           index of its first circuit within the run, from 0
-    ``circuits``       int           how many circuits it holds
+    ``circuits``       int           how many circuits it holds; once it is completed, how many of them it
+                                     has run (the others are in a later batch)
     ``qubits``         int           the width of the widest of them, as the template built it
     ``shots``          int           shots per circuit
     ``status``         str           ``"waiting"``, ``"running"``, then ``"completed"``, ``"failed"`` or
@@ -246,8 +263,8 @@ class _Finished:
 _SAID_PER_CIRCUIT = ("device", "precision", "method", "sampling_mode")
 
 # Metadata of a batch that is not passed on in ``engine_info``: a host name is not for a result file,
-# and the time at work is only there for the time budget.
-_NOT_PASSED_ON = ("hostname", "task_seconds")
+# and the times at work are only there for the time budget and the size of the batches.
+_NOT_PASSED_ON = ("hostname", "task_seconds", "circuit_seconds")
 
 
 def _run_inline(spec: BackendSpec, circuits: list, shots: int) -> _Finished:
@@ -314,14 +331,22 @@ class FlowContext:
     _leftovers: Leftovers = field(default_factory=Leftovers, init=False, repr=False, compare=False)
     # what the reporter is told about the batches; its lock may be taken under _lock, never the other way round
     _batch_reports: Any = field(default=None, init=False, repr=False, compare=False)
+    # how long a circuit was last seen to take on a worker; None until a batch has said it
+    _circuit_seconds: float | None = field(default=None, init=False, repr=False, compare=False)
     _lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _stop: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
 
     # seconds between looks at the cancellation flag while a batch is running
     poll_seconds: ClassVar[float] = 0.2
-    # circuits per batch, that is per worker task. One keeps cancellation and parallelism as fine as
-    # they can be; a larger batch saves an engine that starts a process per call some start-up time.
-    batch_size: ClassVar[int] = 1
+    # circuits per batch, that is per worker task. None: as described under "How circuits are put into
+    # batches" at the top of this module. With a number every batch holds that many, however long they take.
+    batch_size: ClassVar[int | None] = None
+    # seconds of work a batch should hold at least, as far as there are circuits for it
+    least_seconds: ClassVar[float] = 0.25
+    # seconds after which a worker starts no further circuit of a batch
+    most_seconds: ClassVar[float] = 1.0
+    # circuits per batch at most; they travel to the worker together
+    most_circuits: ClassVar[int] = 100
 
     def __post_init__(self) -> None:
         self._batch_reports = BatchReports(self._report_batch)
@@ -469,8 +494,8 @@ class FlowContext:
     def execute(self, circuits: Sequence[QuantumCircuit], shots: int | None = None) -> list[dict[str, int]]:
         """Run ``circuits`` on the configured back end and return their counts in input order.
 
-        The circuits are split into batches of ``batch_size`` (one circuit by default). Inside a
-        Prefect flow each batch is submitted to the flow's task runner, with at most
+        The circuits are split into batches (see "How circuits are put into batches" at the top of this
+        module). Inside a Prefect flow each batch is submitted to the flow's task runner, with at most
         ``limits.max_parallel`` batches in flight (one when no limits are set). Outside a flow the
         batches run one after another in the calling thread. Circuit number ``n`` of the run,
         counting from 0 across calls, runs with seed ``backend.seed + n`` when a seed is set.
@@ -525,8 +550,9 @@ class FlowContext:
             step.detail.setdefault("circuits_done", 0)
 
         first = self.usage["circuits"]  # where circuit 0 of this call sits in the run
-        size = max(1, int(self.batch_size))
         submit = self._submitter()
+        # what is still to be submitted, as (start, stop) within this call
+        waiting: deque[tuple[int, int]] = deque([(0, len(circuits))])
         counts: list[Any] = [None] * len(circuits)
 
         def collect() -> None:
@@ -538,29 +564,36 @@ class FlowContext:
                 self._in_flight.popleft()
             self._batch_reports.deliver()
             counts[batch.start : batch.start + len(result.counts)] = result.counts
+            if len(result.counts) < batch.size:  # its time was up: the rest comes next
+                waiting.appendleft((batch.start + len(result.counts), batch.start + batch.size))
             self._account(result, shots)
             if step is not None:
                 step.update(circuits_done=step.detail["circuits_done"] + len(result.counts))
 
         try:
-            for start in range(0, len(circuits), size):
-                while len(self._in_flight) >= max_parallel:
+            while waiting or self._in_flight:
+                if not waiting or len(self._in_flight) >= max_parallel:
                     collect()
+                    # After the last batch as well: a run cancelled while that batch was computing must
+                    # stop here, not hand its counts on to the stage that follows. The time budget is not
+                    # looked at here: a batch that has returned is kept, and _await looks while it waits.
                     self.check_cancelled()
+                    continue
                 # Before every submission, not only when the window is full: once the run is seen
                 # to be cancelled, or its time is up, no further batch may be handed over.
                 self.check_cancelled()
                 self._check_budget()
+                start, stop = waiting.popleft()
+                size = (
+                    1 if submit is _run_inline and self.batch_size is None else self._size(len(circuits), max_parallel)
+                )
+                if start + size < stop:
+                    waiting.appendleft((start + size, stop))
+                    stop = start + size
                 spec = self.backend
                 if spec.seed is not None:
                     spec = replace(spec, seed=spec.seed + first + start)
-                self._submit_batch(submit, start, spec, circuits[start : start + size], shots, first + start)
-            while self._in_flight:
-                collect()
-                # After the last batch as well: a run cancelled while that batch was computing must
-                # stop here, not hand its counts on to the stage that follows. The time budget is not
-                # looked at here: a batch that has returned is kept, and _await looks while it waits.
-                self.check_cancelled()
+                self._submit_batch(submit, start, spec, circuits[start:stop], shots, first + start)
         except BaseException:
             # whatever went wrong, nothing this call submitted is wanted any more
             with self._lock:
@@ -641,6 +674,16 @@ class FlowContext:
 
     # --- internals of execute ------------------------------------------------------------------
 
+    def _size(self, how_many: int, max_parallel: int) -> int:
+        """How many circuits the next batch may hold, in a call of :meth:`execute` with ``how_many``."""
+        if self.batch_size is not None:
+            return max(1, int(self.batch_size))
+        size = -(-how_many // max_parallel)
+        if self._circuit_seconds is not None:
+            each = max(self._circuit_seconds, 1e-6)
+            size = min(max(size, int(self.least_seconds / each)), int(self.most_seconds / each))
+        return max(1, min(size, self.most_circuits))
+
     def _submit_batch(
         self, submit: Callable[..., Any], start: int, spec: BackendSpec, circuits: list, shots: int, first_circuit: int
     ) -> None:
@@ -666,7 +709,7 @@ class FlowContext:
         if submit is _run_inline:
             # The batch computes here, in this thread, and may take long: only the decision to start
             # it is taken under the lock, so that other threads are not kept waiting for it.
-            submitted = Batch(start)
+            submitted = Batch(start, len(circuits))
             with self._lock:
                 if self._stop.is_set():
                     raise RunCancelled("the run was cancelled")
@@ -682,14 +725,16 @@ class FlowContext:
                 self._in_flight.append(submitted)
             return
         reports = self._listening is not None and self._listening() is not None
-        submitted = Batch(start, on_start=lambda: self._computing_at(time.monotonic()), reports=reports)
-        report = {"report_as": submitted.id} if reports else {}
+        submitted = Batch(start, len(circuits), on_start=lambda: self._computing_at(time.monotonic()), reports=reports)
+        options: dict[str, Any] = {"report_as": submitted.id} if reports else {}
+        if self.batch_size is None:
+            options["most_seconds"] = self.most_seconds
         with self._lock:
             if self._stop.is_set():
                 raise RunCancelled("the run was cancelled")
             submitted.progress = note()
             with self._settled_if_it_raises(submitted.progress):
-                submitted.submitted_as(submit(spec, circuits, shots, **report))
+                submitted.submitted_as(submit(spec, circuits, shots, **options))
             self._in_flight.append(submitted)
             cancelled_meanwhile = self._stop.is_set()
         if cancelled_meanwhile:
@@ -802,6 +847,8 @@ class FlowContext:
 
     def _account(self, result: RunResult, shots: int) -> None:
         done = len(result.counts)
+        if "circuit_seconds" in result.metadata:
+            self._circuit_seconds = float(result.metadata["circuit_seconds"])
         if "task_seconds" in result.metadata:
             # the batch ended before now, so it began no later than this
             self._computing_at(time.monotonic() - float(result.metadata["task_seconds"]))
