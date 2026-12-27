@@ -559,7 +559,11 @@ class FlowContext:
             with self._lock:
                 batch = self._in_flight[0]
             result = self._await(batch)
-            batch.progress.completed(result)
+            error = result.metadata.pop("error", None)  # of a circuit after the ones it holds
+            if error is None:
+                batch.progress.completed(result)
+            else:
+                batch.progress.failed()
             with self._lock:
                 self._in_flight.popleft()
             self._batch_reports.deliver()
@@ -569,6 +573,10 @@ class FlowContext:
             self._account(result, shots)
             if step is not None:
                 step.update(circuits_done=step.detail["circuits_done"] + len(result.counts))
+            if error is not None:
+                if self._cancelled():
+                    raise RunCancelled("the run was cancelled") from error
+                raise error
 
         try:
             while waiting or self._in_flight:

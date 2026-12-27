@@ -20,6 +20,12 @@ from qiskit import QuantumCircuit
 
 from qbitbridge.algorithms.tasks import run_circuits_task
 
+BODY: dict = {}  # not a closure of the flow: Dask sends the flow along with every task
+
+
+def run_body():
+    return BODY["run"]()
+
 
 def circuits(how_many: int) -> list[QuantumCircuit]:
     made = []
@@ -203,14 +209,36 @@ def test_without_a_time_the_task_runs_all_it_was_given_in_one_go():
     assert "circuit_seconds" not in result.metadata
 
 
-def test_a_circuit_that_fails_fails_its_batch():
+def test_a_circuit_that_fails_leaves_the_results_before_it():
     def third_fails(circuit, shots, seed):
         if circuit.name == "c2":
             raise RuntimeError("out of memory")
         return {"0": shots}
 
-    with fake_engine(third_fails), pytest.raises(EngineRunError, match="out of memory"):
-        run_circuits_task.fn(BackendSpec(), circuits(5), 10, most_seconds=60.0)
+    with fake_engine(third_fails):
+        result = run_circuits_task.fn(BackendSpec(), circuits(5), 10, most_seconds=60.0)
+        assert len(result.counts) == 1 and isinstance(result.metadata["error"], EngineRunError)
+        with pytest.raises(EngineRunError, match="out of memory"):  # nothing to return
+            run_circuits_task.fn(BackendSpec(), circuits(5)[2:], 10, most_seconds=60.0)
+
+
+def test_what_a_worker_ran_before_a_circuit_failed_is_accounted_for(prefect_harness, batch_recorder):
+    from prefect import flow
+
+    def third_fails(circuit, shots, seed):
+        if circuit.name == "c2":
+            raise RuntimeError("out of memory")
+        return {"0": shots}
+
+    ctx = context(max_parallel=1, reporter=batch_recorder)
+    BODY["run"] = lambda: ctx.execute(circuits(5))
+    with fake_engine(third_fails) as engine, pytest.raises(EngineRunError, match="out of memory"):
+        flow(run_body, name="batch-sizes", validate_parameters=False)()
+    # the engine is called for one circuit, then for two of which the second fails; nothing runs twice
+    assert [circuit.name for circuit in engine.circuits] == ["c0", "c1", "c2"][: len(engine.circuits)]
+    assert ctx.usage["circuits"] == 1 and ctx.usage["shots"] == 10
+    (batch,) = batch_recorder.batches
+    assert batch["status"] == "failed" and batch["finished_at"] is not None
 
 
 def test_the_facts_of_several_calls_are_put_together():
@@ -240,13 +268,6 @@ def test_placing_a_circuit_does_not_depend_on_the_batch_it_is_in(monkeypatch):
 
 
 # --- all of it together, on a Dask cluster inside this process ---------------------------------------
-
-
-BODY: dict = {}  # not a closure of the flow: Dask sends the flow along with every task
-
-
-def run_body():
-    return BODY["run"]()
 
 
 @pytest.mark.parametrize(("delay", "batches"), [(0.0, 1), (0.03, 3)], ids=["small", "large"])

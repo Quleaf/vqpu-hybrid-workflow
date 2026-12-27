@@ -51,6 +51,9 @@ def _run_for(
 
     The engine gets one circuit first, then up to twice as many as before in each call, as long as they are
     expected to fit in: an engine that starts a process per call is started a few times, not once per circuit.
+
+    When a call fails, what the earlier ones returned is not lost: it is the result, whose metadata has the
+    exception as ``error``. If there is nothing to return, the exception is raised.
     """
     parts: list[sim.RunResult] = []
     begun = time.monotonic()
@@ -58,9 +61,16 @@ def _run_for(
     while True:
         call = time.monotonic()
         part = spec if spec.seed is None else replace(spec, seed=spec.seed + done)
-        parts.append(
-            sim.run_circuits(part, circuits[done : done + size], shots, transpile_to_target=transpile_to_target)
-        )
+        try:
+            parts.append(
+                sim.run_circuits(part, circuits[done : done + size], shots, transpile_to_target=transpile_to_target)
+            )
+        except Exception as error:
+            if not parts:
+                raise
+            result = sim.join_results(parts)
+            result.metadata["error"] = error
+            return result
         now = time.monotonic()
         done += size
         each = max((now - call) / size, 1e-6)
