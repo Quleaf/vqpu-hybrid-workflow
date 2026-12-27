@@ -9,8 +9,28 @@ things from it:
   returns their counts;
 * ``ctx.check_cancelled()`` gives a long classical stage a place to stop.
 
-Steps are reported from the flow body, on the driver. A worker task never
-touches the reporter, so a reporter can be any ordinary object.
+Steps and outputs are reported from the flow body, on the driver. A worker task
+never touches the reporter, so a reporter can be any ordinary object.
+
+What ran where
+--------------
+
+A reporter that has the optional method ``batch_updated`` is also told about every
+batch of circuits, so that whoever started the run can show what ran where, and
+when: once when the batch is submitted and again at each change (see
+:class:`Reporter`). A change is reported by the thread that learns of it, which
+under Dask is mostly the event loop of the Dask client. What is guaranteed:
+
+* The updates of a run come one at a time and in order, so those of each batch do
+  too, and its status never goes back.
+* :meth:`FlowContext.execute` returns, or raises, after the last update about its
+  batches, so a step ends after what ran in it. Only a reporter that blocks for
+  seconds breaks this.
+* A batch is ``"completed"`` when its result has been collected and not when its
+  worker is through with it, so the completed batches are the ones counted in
+  ``usage``. In between it is ``"running"`` with ``finished_at`` set.
+
+How this is done is described in :mod:`qbitbridge.algorithms.progress`.
 
 The time budget
 ---------------
@@ -65,6 +85,7 @@ from .base import (
     validate_output,
 )
 from .batches import TOPIC, Batch, Leftovers, hear
+from .progress import BatchReports, BatchProgress
 
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
@@ -89,7 +110,47 @@ STEP_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "cancelled")
 
 @runtime_checkable
 class Reporter(Protocol):
-    """Receives a run's progress. Every ``detail`` is a small JSON-serialisable dictionary."""
+    """Receives a run's progress. Every ``detail`` is a small JSON-serialisable dictionary.
+
+    A reporter may have one more method. It is optional, and therefore not declared below: an object
+    without it is a ``Reporter`` as well. ::
+
+        def batch_updated(self, batch: dict) -> None
+
+    It is called when a batch of circuits is submitted and whenever something about it changes, each time
+    with all that is known about the batch, in a dictionary the reporter may keep:
+
+    ================== ============= ==================================================================
+    key                type          meaning
+    ================== ============= ==================================================================
+    ``n``              int           number within the run, from 1, in order of submission
+    ``step``           int or None   ``seq`` of the innermost step that was open when it was submitted
+    ``first_circuit``  int           index of its first circuit within the run, from 0
+    ``circuits``       int           how many circuits it holds
+    ``qubits``         int           the width of the widest of them, as the template built it
+    ``shots``          int           shots per circuit
+    ``status``         str           ``"waiting"``, ``"running"``, then ``"completed"``, ``"failed"`` or
+                                     ``"cancelled"``
+    ``submitted_at``   float         when it was handed to the task runner
+    ``started_at``     float or None when a worker (last) started it; None if that is not known
+    ``finished_at``    float or None when its worker was through with it or, failing that, when its
+                                     result was collected or the run gave up on it
+    ``worker``         str or None   Dask address of the worker that (last) started it; None outside Dask
+    ``starts``         int           how often it was started: more than once if a worker was lost
+    ``engine_seconds`` float or None how long the engine call took; None until it is completed
+    ================== ============= ==================================================================
+
+    The times are ``time.time()`` of this process, never of a worker.
+
+    ``"failed"`` is the batch whose error ended the run. The others that were out at that moment, and all of
+    them when the run was cancelled or its time was spent, are ``"cancelled"``, although one that was
+    computing runs to its end. Nothing more is said about a batch after one of the last three.
+
+    The other methods are called by the thread the run is in. This one can be called by any thread,
+    Dask's event loop included, though never by two at once. So it must not block, and it must not
+    call back into the context when it is not in the run's own thread. What it raises is logged and
+    does not harm the run.
+    """
 
     def step_started(self, seq: int, key: str, title: str, kind: str, detail: dict) -> None:
         """Step ``seq`` (numbered from 1) began. ``kind`` is ``"classical"`` or ``"circuits"``."""
@@ -119,9 +180,12 @@ class NullReporter:
     def output(self, key: str, value: Any) -> None:
         return None
 
+    def batch_updated(self, batch: dict) -> None:
+        return None
+
 
 class LoggingReporter:
-    """Logs each call; used by the command line."""
+    """Logs each call; used by the command line. Batches, of which there can be thousands, at debug level."""
 
     def __init__(self, log: logging.Logger | None = None, level: int = logging.INFO) -> None:
         self._log = log or logger
@@ -138,6 +202,9 @@ class LoggingReporter:
 
     def output(self, key: str, value: Any) -> None:
         self._log.log(self._level, "output %s is available", key)
+
+    def batch_updated(self, batch: dict) -> None:
+        self._log.debug("batch %s:%s", batch["n"], _suffix({key: batch[key] for key in batch if key != "n"}))
 
 
 def _suffix(detail: dict) -> str:
@@ -245,6 +312,8 @@ class FlowContext:
     _in_flight: deque = field(default_factory=deque, init=False, repr=False, compare=False)
     # batches that were out when a call of execute() raised, until they finish
     _leftovers: Leftovers = field(default_factory=Leftovers, init=False, repr=False, compare=False)
+    # what the reporter is told about the batches; its lock may be taken under _lock, never the other way round
+    _batch_reports: Any = field(default=None, init=False, repr=False, compare=False)
     _lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     _stop: Any = field(default_factory=threading.Event, init=False, repr=False, compare=False)
 
@@ -253,6 +322,9 @@ class FlowContext:
     # circuits per batch, that is per worker task. One keeps cancellation and parallelism as fine as
     # they can be; a larger batch saves an engine that starts a process per call some start-up time.
     batch_size: ClassVar[int] = 1
+
+    def __post_init__(self) -> None:
+        self._batch_reports = BatchReports(self._report_batch)
 
     # --- set up by the runner ----------------------------------------------------------------
 
@@ -282,12 +354,17 @@ class FlowContext:
                 f"the run used up its time budget of {budget} s, counted from the start of its first circuit"
             )
 
-    def _report(self, method: str, *args: Any) -> None:
+    def _report(self, method: str, *args: Any, optional: bool = False) -> None:
         # Progress is display data: a reporter that fails must not fail the run.
         try:
+            if optional and getattr(self.reporter, method, None) is None:
+                return
             getattr(self.reporter, method)(*args)
         except Exception as error:
             logger.warning("the reporter failed in %s: %s: %s", method, type(error).__name__, error)
+
+    def _report_batch(self, batch: dict) -> None:
+        self._report("batch_updated", batch, optional=True)
 
     # --- for templates -----------------------------------------------------------------------
 
@@ -455,9 +532,11 @@ class FlowContext:
         def collect() -> None:
             with self._lock:
                 batch = self._in_flight[0]
-            result = self._await(batch.future)
+            result = self._await(batch)
+            batch.progress.completed(result)
             with self._lock:
                 self._in_flight.popleft()
+            self._batch_reports.deliver()
             counts[batch.start : batch.start + len(result.counts)] = result.counts
             self._account(result, shots)
             if step is not None:
@@ -475,7 +554,7 @@ class FlowContext:
                 spec = self.backend
                 if spec.seed is not None:
                     spec = replace(spec, seed=spec.seed + first + start)
-                self._submit_batch(submit, start, spec, circuits[start : start + size], shots)
+                self._submit_batch(submit, start, spec, circuits[start : start + size], shots, first + start)
             while self._in_flight:
                 collect()
                 # After the last batch as well: a run cancelled while that batch was computing must
@@ -489,9 +568,13 @@ class FlowContext:
                 left = self._leftovers.take(abandoned)
                 self._in_flight.clear()
             for batch in abandoned:
+                batch.progress.cancelled()  # unless it is the one that failed
+            for batch in abandoned:
                 batch.give_up()
             self._leftovers.follow(left)
+            self._batch_reports.finish()
             raise
+        self._batch_reports.finish()
         return counts
 
     def in_flight_keys(self) -> list[str]:
@@ -559,23 +642,42 @@ class FlowContext:
     # --- internals of execute ------------------------------------------------------------------
 
     def _submit_batch(
-        self, submit: Callable[..., Any], start: int, spec: BackendSpec, circuits: list, shots: int
+        self, submit: Callable[..., Any], start: int, spec: BackendSpec, circuits: list, shots: int, first_circuit: int
     ) -> None:
         """Hand one batch over and record it, unless :meth:`cancel_in_flight` got there first.
 
         The stop flag is read, the batch submitted and its future recorded under the lock in which
         :meth:`cancel_in_flight` sets the flag and takes stock. Either this batch is recorded before
         the cancellation looks, and is cancelled by it, or it is never submitted.
+
+        The batch is noted for the reporter before it is submitted, since a worker can be heard to start it
+        before the submission returns, and the reporter is told once the lock is free again.
         """
+
+        def note() -> BatchProgress:
+            return self._batch_reports.submit(
+                step=self._open_steps[-1].seq if self._open_steps else None,
+                first_circuit=first_circuit,
+                circuits=len(circuits),
+                qubits=max(int(circuit.num_qubits) for circuit in circuits),
+                shots=shots,
+            )
+
         if submit is _run_inline:
             # The batch computes here, in this thread, and may take long: only the decision to start
             # it is taken under the lock, so that other threads are not kept waiting for it.
+            submitted = Batch(start)
             with self._lock:
                 if self._stop.is_set():
                     raise RunCancelled("the run was cancelled")
-            self._computing_at(time.monotonic())
-            submitted = Batch(start)
-            submitted.submitted_as(submit(spec, circuits, shots))
+                submitted.progress = note()
+            with self._settled_if_it_raises(submitted.progress):
+                submitted.progress.started()
+                self._batch_reports.deliver()
+                self._computing_at(time.monotonic())
+                submitted.submitted_as(submit(spec, circuits, shots))
+            submitted.progress.ended()
+            self._batch_reports.deliver()
             with self._lock:
                 self._in_flight.append(submitted)
             return
@@ -585,7 +687,9 @@ class FlowContext:
         with self._lock:
             if self._stop.is_set():
                 raise RunCancelled("the run was cancelled")
-            submitted.submitted_as(submit(spec, circuits, shots, **report))
+            submitted.progress = note()
+            with self._settled_if_it_raises(submitted.progress):
+                submitted.submitted_as(submit(spec, circuits, shots, **report))
             self._in_flight.append(submitted)
             cancelled_meanwhile = self._stop.is_set()
         if cancelled_meanwhile:
@@ -593,6 +697,37 @@ class FlowContext:
             # cancel_in_flight() from inside the submission, before this batch was on record.
             submitted.cancel()
             raise RunCancelled("the run was cancelled")
+        self._note_the_end(submitted)
+        self._batch_reports.deliver()
+
+    @staticmethod
+    @contextmanager
+    def _settled_if_it_raises(progress: BatchProgress) -> Iterator[None]:
+        """For the time in which a batch is not on record yet, so that nobody else would settle it."""
+        try:
+            yield
+        except BaseException as error:
+            if isinstance(error, Exception) and not isinstance(error, RunCancelled):
+                progress.failed()
+            else:
+                progress.cancelled()
+            raise
+
+    def _note_the_end(self, batch: Batch) -> None:
+        """Have Prefect's own task runners say when ``batch`` is through; under Dask its worker does.
+
+        Batches are collected in the order of their submission, so that one was collected can be long after.
+        """
+        add_done_callback = getattr(batch.wrapped, "add_done_callback", None)
+        if batch.key is not None or not callable(add_done_callback):
+            return
+
+        def through(future: Any) -> None:
+            if not future.cancelled():  # or it never ran
+                batch.progress.ended()
+                self._batch_reports.deliver()
+
+        add_done_callback(through)
 
     def _submitter(self) -> Callable[..., Any]:
         """How a batch is started: through the running flow's task runner, or directly when there is none."""
@@ -626,19 +761,24 @@ class FlowContext:
         except Exception as error:  # the start is then learned from the first result
             logger.debug("cannot listen for the start of the circuits: %s", error)
 
-    def _await(self, future: Any) -> RunResult:
+    def _await(self, batch: Batch) -> RunResult:
         """Wait for a batch, looking at the cancellation flag and the time budget while it runs."""
+        future = batch.future
         wrapped = getattr(future, "wrapped_future", None)
+        looking = False  # what is raised by a look at the run is not the fault of the batch
         try:
             if wrapped is not None and hasattr(wrapped, "done") and hasattr(future, "wait"):
                 while not wrapped.done():
                     future.wait(timeout=self.poll_seconds)
                     if not wrapped.done():
+                        looking = True
                         self.check_cancelled()
                         running = getattr(wrapped, "running", None)
                         if callable(running) and running():
                             self._computing_at(time.monotonic())
+                        self._look_who_runs()
                         self._check_budget()
+                        looking = False
             return future.result()
         except RunCancelled:
             raise
@@ -648,7 +788,17 @@ class FlowContext:
             # Without a cancellation the same errors are real failures and go up unchanged.
             if self._cancelled():
                 raise RunCancelled("the run was cancelled") from error
+            if not looking:
+                batch.progress.failed()
             raise
+
+    def _look_who_runs(self) -> None:
+        """Note which of the batches run, where the future can tell: Prefect's own task runners, not Dask."""
+        for batch in list(self._in_flight):  # changed by this thread only
+            running = getattr(batch.wrapped, "running", None)
+            if callable(running) and running():
+                batch.progress.seen_running()
+        self._batch_reports.deliver()
 
     def _account(self, result: RunResult, shots: int) -> None:
         done = len(result.counts)

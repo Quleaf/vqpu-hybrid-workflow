@@ -56,9 +56,31 @@ class RecordingReporter:
         return {event[1]: event[2] for event in self.named("output")}
 
 
+class BatchRecordingReporter(RecordingReporter):
+    """Also has the optional ``batch_updated``, and keeps what it is told in the same list."""
+
+    def batch_updated(self, batch):
+        self.events.append(("batch_updated", batch))
+
+    def updates(self, n: int) -> list[dict]:
+        """All that was said about batch ``n``, in order."""
+        return [event[1] for event in self.named("batch_updated") if event[1]["n"] == n]
+
+    @property
+    def batches(self) -> list[dict]:
+        """The last word on each batch, by number."""
+        last = {event[1]["n"]: event[1] for event in self.named("batch_updated")}
+        return [last[n] for n in sorted(last)]
+
+
 @pytest.fixture
 def recorder() -> RecordingReporter:
     return RecordingReporter()
+
+
+@pytest.fixture
+def batch_recorder() -> BatchRecordingReporter:
+    return BatchRecordingReporter()
 
 
 @pytest.fixture(scope="session")

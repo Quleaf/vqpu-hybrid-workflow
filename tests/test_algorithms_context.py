@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from qbitbridge.sim import BackendSpec, EngineRunError
-from qbitbridge.algorithms import batches, context as context_module
+from qbitbridge.algorithms import batches, context as context_module, progress
 from qbitbridge.sim.testing import fake_engine
 from qbitbridge.algorithms.base import (
     Limits,
@@ -99,10 +99,12 @@ def test_usage_is_not_shared_between_contexts():
     assert first.usage is not second.usage
 
 
-def test_reporters_satisfy_the_protocol(recorder):
+def test_reporters_satisfy_the_protocol(recorder, batch_recorder):
     assert isinstance(NullReporter(), Reporter)
     assert isinstance(LoggingReporter(), Reporter)
-    assert isinstance(recorder, Reporter)
+    # batch_updated is optional: a reporter is one with it and without it
+    assert not hasattr(recorder, "batch_updated") and isinstance(recorder, Reporter)
+    assert isinstance(batch_recorder, Reporter)
 
 
 def test_null_reporter_ignores_everything():
@@ -111,6 +113,7 @@ def test_null_reporter_ignores_everything():
     assert reporter.step_updated(1, {}) is None
     assert reporter.step_finished(1, "completed", {}, 0.1) is None
     assert reporter.output("counts", {}) is None
+    assert reporter.batch_updated({}) is None
 
 
 def test_logging_reporter_logs_each_call(caplog):
@@ -125,6 +128,17 @@ def test_logging_reporter_logs_each_call(caplog):
     assert "Build the circuit" in text and "build" in text
     assert "completed" in text and "0.25" in text
     assert "counts" in text
+
+
+def test_logging_reporter_keeps_the_batches_to_the_debug_level(caplog):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=LoggingReporter())
+    with caplog.at_level(logging.INFO, logger="qbitbridge.algorithms"), fake_engine(name_as_counts):
+        ctx.execute(circuits(1))
+    assert caplog.records == []
+    with caplog.at_level(logging.DEBUG, logger="qbitbridge.algorithms"), fake_engine(name_as_counts):
+        ctx.execute(circuits(1))
+    said = [record.getMessage() for record in caplog.records if record.getMessage().startswith("batch 2: ")]
+    assert "waiting" in said[0] and "running" in said[1] and "completed" in said[-1]
 
 
 # --- steps ---------------------------------------------------------------------------------------
@@ -1409,12 +1423,14 @@ def follower(monkeypatch) -> Follower:
 class Abandoned:
     """A run with three batches out, the second of them computing. ``end`` makes it give up on them."""
 
-    def __init__(self, follower: Follower, clock: Clock | None = None) -> None:
+    def __init__(self, follower: Follower, clock: Clock | None = None, reporter=None) -> None:
         self.follower = follower
         self.clock = clock
         self.switch = Switch()
         self.interrupt = False
-        self.ctx = FlowContext(BackendSpec(), shots=10, is_cancelled=self._is_cancelled)
+        self.ctx = FlowContext(
+            BackendSpec(), shots=10, reporter=reporter or NullReporter(), is_cancelled=self._is_cancelled
+        )
         self.ctx.poll_seconds = 0.01
         self.ctx._bind(limits(max_parallel=3, max_run_seconds=10), ())
         self.runner = FakeRunner(release=threading.Event()).install(self.ctx)
@@ -1645,3 +1661,473 @@ def test_a_scheduler_that_cannot_be_reached_is_no_error(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="qbitbridge.algorithms"):
         assert batches._connect(nowhere) is None
     assert "cannot follow the circuits that are still computing" in caplog.text
+
+
+# --- what the reporter is told about each batch ------------------------------------------------------------
+
+
+KEYS = {
+    "n": int,
+    "step": (int, type(None)),
+    "first_circuit": int,
+    "circuits": int,
+    "qubits": int,
+    "shots": int,
+    "status": str,
+    "submitted_at": float,
+    "started_at": (float, type(None)),
+    "finished_at": (float, type(None)),
+    "worker": (str, type(None)),
+    "starts": int,
+    "engine_seconds": (float, type(None)),
+}
+
+
+class WallClock:
+    """Stands in for the ``time`` module where batches are given their times."""
+
+    def __init__(self) -> None:
+        self.now = 5000.0
+
+    def time(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def wall(monkeypatch) -> WallClock:
+    wall = WallClock()
+    monkeypatch.setattr(progress, "time", wall)
+    return wall
+
+
+class OnDask:
+    """``execute`` in a thread of its own, on a stand-in for Dask whose workers say what a test has them say."""
+
+    def __init__(self, reporter, how_many: int = 1, max_parallel: int = 1, outcomes=None) -> None:
+        self.ctx = FlowContext(BackendSpec(), shots=10, reporter=reporter, limits=limits(max_parallel=max_parallel))
+        self.ctx.poll_seconds = 0.01
+        self.release = threading.Event()
+        self.runner = FakeRunner(outcomes=outcomes, release=self.release).install(self.ctx)
+        self.dask = DaskLike()
+        self.ctx._listen(self.dask)
+        self.stamp = 0.0
+        self.thread, self.box = in_thread(lambda: self.ctx.execute(circuits(how_many)))
+        wait_until(lambda: len(self.ctx._in_flight) == max_parallel)
+        self.held = list(self.ctx._in_flight)  # or an event that is late would find no batch
+
+    def says(self, event: str, index: int = 0, worker: str = "tcp://worker-0", again: bool = False) -> None:
+        self.stamp += 0 if again else 1
+        message = {"batch": self.runner.reports_as[index], "event": event, "worker": worker}
+        batches.hear((self.stamp, message))
+
+    def finish(self) -> None:
+        self.release.set()
+        self.thread.join(timeout=30)
+        assert not self.thread.is_alive()
+
+
+def said(updates: list[dict], *names: str) -> list[tuple]:
+    return [tuple(update[name] for name in names) for update in updates]
+
+
+def test_without_a_flow_every_batch_is_reported(batch_recorder, wall):
+    ctx = FlowContext(BackendSpec(), shots=30, reporter=batch_recorder)
+
+    def three_seconds(circuit, shots, seed):
+        wall.now += 3
+        return {"0": shots}
+
+    with fake_engine(three_seconds):
+        with ctx.step("build", "Build"):
+            pass
+        with ctx.step("run", "Run", kind="circuits"):
+            ctx.execute(circuits(2))
+        ctx.execute(circuits(1), shots=7)
+
+    assert said(batch_recorder.updates(1), "status", "submitted_at", "started_at", "finished_at") == [
+        ("waiting", 5000.0, None, None),
+        ("running", 5000.0, 5000.0, None),
+        ("running", 5000.0, 5000.0, 5003.0),  # through, and its result not taken in yet
+        ("completed", 5000.0, 5000.0, 5003.0),
+    ]
+    assert said(batch_recorder.batches, "n", "step", "first_circuit", "circuits", "qubits", "shots") == [
+        (1, 2, 0, 1, 1, 30),
+        (2, 2, 1, 1, 1, 30),
+        (3, None, 2, 1, 1, 7),
+    ]
+    assert said(batch_recorder.batches, "status", "worker", "starts") == [("completed", None, 1)] * 3
+    for _, batch in batch_recorder.named("batch_updated"):
+        assert list(batch) == list(KEYS)
+        assert all(isinstance(batch[key], kind) for key, kind in KEYS.items())
+        assert (batch["engine_seconds"] is not None) == (batch["status"] == "completed")
+    # what a step computed is settled when the step ends
+    names = [event[0] for event in batch_recorder.events]
+    last_of_step = max(i for i, e in enumerate(batch_recorder.events) if e[0] == "batch_updated" and e[1]["n"] == 2)
+    assert last_of_step < len(names) - 1 - names[::-1].index("step_finished")
+
+
+def test_a_batch_says_which_circuits_it_holds_and_how_wide_they_are(batch_recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    ctx.batch_size = 2
+    made = [QuantumCircuit(width, 1) for width in (2, 5, 3)]
+    for circuit in made:
+        circuit.measure(0, 0)
+    with fake_engine({"0": 10}):
+        ctx.execute(made)
+    assert said(batch_recorder.batches, "first_circuit", "circuits", "qubits") == [(0, 2, 5), (2, 1, 3)]
+
+
+def test_every_update_is_a_dictionary_of_its_own(batch_recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    with fake_engine(name_as_counts):
+        ctx.execute(circuits(1))
+    updates = batch_recorder.updates(1)
+    assert len({id(update) for update in updates}) == len(updates) > 2
+
+
+def test_a_reporter_that_fails_on_batches_does_not_break_the_run(batch_recorder, caplog):
+    def refuse(batch):
+        raise ConnectionError("server unreachable")
+
+    batch_recorder.batch_updated = refuse
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    with caplog.at_level(logging.WARNING, logger="qbitbridge.algorithms"), fake_engine(name_as_counts):
+        assert len(ctx.execute(circuits(2))) == 2
+    assert "batch_updated" in caplog.text and "server unreachable" in caplog.text
+
+
+def test_without_a_flow_a_batch_that_fails_and_one_that_is_given_up(batch_recorder, wall):
+    def second_fails(circuit, shots, seed):
+        wall.now += 1
+        if circuit.name == "c1":
+            raise RuntimeError("no memory")
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder, limits=limits(max_parallel=4))
+    with fake_engine(second_fails), pytest.raises(EngineRunError):
+        ctx.execute(circuits(3))
+    # the counts of the first were in, and were dropped with the run: "completed" are those the run used
+    assert said(batch_recorder.batches, "status", "started_at", "finished_at", "engine_seconds") == [
+        ("cancelled", 5000.0, 5001.0, None),
+        ("failed", 5001.0, 5002.0, None),
+    ]
+    assert ctx.usage["circuits"] == 0
+
+
+def test_under_dask_the_workers_say_where_and_when(batch_recorder, wall):
+    run = OnDask(batch_recorder)
+    wall.now += 100
+    run.says("started", worker="tcp://worker-7")
+    wall.now += 20
+    run.says("ended", worker="tcp://worker-7")
+    wall.now += 5  # the result is collected later than the worker was through
+    run.finish()
+    assert run.box["result"] == [{"0": 10}]
+    assert said(batch_recorder.updates(1), "status", "started_at", "finished_at", "worker", "starts") == [
+        ("waiting", None, None, None, 0),
+        ("running", 5100.0, None, "tcp://worker-7", 1),
+        ("running", 5100.0, 5120.0, "tcp://worker-7", 1),
+        ("completed", 5100.0, 5120.0, "tcp://worker-7", 1),
+    ]
+    assert batch_recorder.batches[0]["engine_seconds"] == 0.01
+
+
+def test_a_batch_whose_worker_is_lost_starts_again(batch_recorder, wall):
+    run = OnDask(batch_recorder)
+    run.says("started", worker="tcp://worker-0")
+    wall.now += 10
+    run.says("started", worker="tcp://worker-1")
+    run.says("ended", worker="tcp://worker-0")  # the one it was taken from: its word no longer counts
+    wall.now += 10
+    run.says("ended", worker="tcp://worker-1")
+    wall.now += 10
+    run.says("started", worker="tcp://worker-1")  # the result was lost before the run had it
+    wall.now += 10
+    run.says("ended", worker="tcp://worker-1")
+    run.finish()
+    assert said(batch_recorder.updates(1), "status", "started_at", "finished_at", "worker", "starts") == [
+        ("waiting", None, None, None, 0),
+        ("running", 5000.0, None, "tcp://worker-0", 1),
+        ("running", 5010.0, None, "tcp://worker-1", 2),
+        ("running", 5010.0, 5020.0, "tcp://worker-1", 2),
+        ("running", 5030.0, None, "tcp://worker-1", 3),
+        ("running", 5030.0, 5040.0, "tcp://worker-1", 3),
+        ("completed", 5030.0, 5040.0, "tcp://worker-1", 3),
+    ]
+
+
+def test_an_event_that_reaches_the_process_twice_counts_once(batch_recorder):
+    """Every Dask client of the process that listens passes on the events of all runs on its cluster."""
+    run = OnDask(batch_recorder)
+    run.says("started")
+    run.says("started", again=True)
+    run.says("ended")
+    run.says("ended", again=True)
+    run.finish()
+    assert said(batch_recorder.updates(1), "status", "starts") == [
+        ("waiting", 0),
+        ("running", 1),
+        ("running", 1),
+        ("completed", 1),
+    ]
+
+
+@pytest.mark.parametrize("heard", ["nothing", "the start"])
+def test_what_was_not_heard_follows_from_the_time_at_work(heard, batch_recorder, wall):
+    result = dataclasses.replace(run_result(), metadata={"task_seconds": 7.0})
+    run = OnDask(batch_recorder, outcomes=[result])
+    wall.now += 100
+    if heard == "the start":
+        run.says("started")
+        wall.now += 9
+    run.finish()
+    (batch,) = batch_recorder.batches
+    # with the start heard the end is 7 s after it; with neither, the end is when the result was collected
+    expected = (5100.0, 5107.0) if heard == "the start" else (5093.0, 5100.0)
+    assert (batch["started_at"], batch["finished_at"]) == expected
+    assert (batch["status"], batch["starts"]) == ("completed", 1)
+
+    for event in ("started", "ended"):  # too late: the batch is settled
+        run.says(event, worker="tcp://worker-3")
+    assert batch_recorder.batches == [batch]
+
+
+def test_a_start_nobody_can_tell_is_left_out(batch_recorder, wall):
+    run = OnDask(batch_recorder)
+    wall.now += 100
+    run.finish()
+    (batch,) = batch_recorder.batches
+    assert (batch["status"], batch["started_at"], batch["finished_at"]) == ("completed", None, 5100.0)
+
+
+@pytest.mark.parametrize("how", WAYS_TO_END)
+def test_a_run_that_ends_early_settles_its_batches(how, batch_recorder, follower, clock, wall):
+    run = Abandoned(follower, clock, reporter=batch_recorder)
+    wall.now += 50
+    run.end(how)
+    first = "failed" if how == "another batch failed" else "cancelled"
+    assert said(batch_recorder.batches, "n", "status", "started_at", "finished_at", "worker", "starts") == [
+        (1, first, None, 5050.0, None, 0),
+        (2, "cancelled", 5000.0, 5050.0, "tcp://worker-0", 1),
+        (3, "cancelled", None, 5050.0, None, 0),
+    ]
+    settled = batch_recorder.batches
+    wall.now += 50
+    run.says("ended", 1)  # it computed on, for nobody
+    run.says("started", 2)
+    assert batch_recorder.batches == settled
+
+
+def test_a_limit_the_worker_ran_into_is_a_failure_of_that_batch(batch_recorder):
+    """The same exception from the time budget says nothing against the batch that was awaited."""
+    run = OnDask(batch_recorder, how_many=2, max_parallel=2, outcomes=[LimitExceeded("too wide"), run_result()])
+    run.finish()
+    assert isinstance(run.box["error"], LimitExceeded)
+    assert said(batch_recorder.batches, "status") == [("failed",), ("cancelled",)]
+
+
+def test_an_error_that_is_not_of_the_batch_does_not_make_it_a_failed_one(batch_recorder):
+    run = OnDask(batch_recorder)
+
+    def broken() -> bool:
+        raise OSError("the flag cannot be read")
+
+    run.ctx.is_cancelled = broken
+    run.thread.join(timeout=30)
+    assert isinstance(run.box["error"], OSError)
+    assert said(batch_recorder.batches, "status") == [("cancelled",)]
+
+
+def test_a_batch_the_task_runner_refuses_has_failed(batch_recorder):
+    def refuse(spec, batch, shots):
+        raise ConnectionError("the scheduler has gone away")
+
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    ctx._submitter = lambda: refuse
+    with pytest.raises(ConnectionError):
+        ctx.execute(circuits(2))
+    assert said(batch_recorder.updates(1), "status", "starts") == [("waiting", 0), ("failed", 0)]
+    assert len(batch_recorder.batches) == 1
+
+
+def test_a_batch_that_is_never_submitted_is_not_reported(batch_recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder, limits=limits(max_parallel=2))
+    runner = FakeRunner(release=threading.Event()).install(ctx)
+
+    def cancelled_by_somebody() -> bool:
+        if runner.futures:
+            ctx.cancel_in_flight()
+        return False
+
+    ctx.is_cancelled = cancelled_by_somebody
+    with pytest.raises(RunCancelled):
+        ctx.execute(circuits(4))
+    assert said(batch_recorder.batches, "n", "status") == [(1, "cancelled")]
+
+
+def test_a_worker_heard_during_the_submission_waits_for_nothing(batch_recorder):
+    """Its word can be there before the submission returns, which goes on under the lock of the context."""
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    runner = FakeRunner()
+    ctx._listen(DaskLike())
+    ctx._listening = lambda: True
+    returned = []
+
+    def submit(spec, batch, shots, report_as):
+        event = (1.0, {"batch": report_as, "event": "started", "worker": "tcp://worker-0"})
+        thread, _ = in_thread(lambda: batches.hear(event))
+        thread.join(timeout=10)
+        returned.append(not thread.is_alive())
+        return runner.submit(spec, batch, shots, report_as)
+
+    ctx._submitter = lambda: submit
+    ctx.execute(circuits(1))
+    assert returned == [True]
+    assert said(batch_recorder.updates(1), "status") == [("waiting",), ("running",), ("completed",)]
+
+
+class SlowReporter:
+    """Takes until ``go_on`` is set to handle the update with ``status``; notes the updates it is through with."""
+
+    def __init__(self, status: str) -> None:
+        self.status = status
+        self.busy, self.go_on = threading.Event(), threading.Event()
+        self.updates: list[dict] = []
+        self.at_once = self.most_at_once = 0
+
+    def batch_updated(self, batch: dict) -> None:
+        self.at_once += 1
+        self.most_at_once = max(self.most_at_once, self.at_once)
+        if batch["status"] == self.status and not self.busy.is_set():
+            self.busy.set()
+            assert self.go_on.wait(timeout=30)
+        self.updates.append(batch)
+        self.at_once -= 1
+
+
+def test_the_event_loop_does_not_wait_for_a_reporter_that_is_busy_in_another_thread():
+    reporter = SlowReporter("waiting")
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=reporter)
+    runner = FakeRunner().install(ctx)
+    ctx._listen(dask := DaskLike())
+    thread, box = in_thread(lambda: ctx.execute(circuits(1)))
+    assert reporter.busy.wait(timeout=10)
+    hearing, _ = in_thread(lambda: dask.worker_says("started", runner.reports_as[0]))
+    hearing.join(timeout=10)
+    assert not hearing.is_alive() and reporter.updates == []
+    reporter.go_on.set()
+    thread.join(timeout=10)
+    assert box["result"] == [{"0": 10}]
+    assert said(reporter.updates, "status") == [("waiting",), ("running",), ("completed",)]
+    assert reporter.most_at_once == 1
+
+
+def test_execute_returns_once_the_last_word_on_its_batches_was_said():
+    reporter = SlowReporter("running")
+    run = OnDask(reporter)
+    in_thread(lambda: run.says("started"))
+    assert reporter.busy.wait(timeout=10)  # the event loop is with the reporter while the result comes in
+    run.release.set()
+    run.thread.join(timeout=0.3)
+    assert run.thread.is_alive()
+    reporter.go_on.set()
+    run.thread.join(timeout=10)
+    assert run.box["result"] == [{"0": 10}]
+    assert said(reporter.updates, "status") == [("waiting",), ("running",), ("completed",)]
+
+
+def test_a_reporter_that_never_comes_back_does_not_keep_the_result(monkeypatch):
+    monkeypatch.setattr(progress, "LAST_WORD_SECONDS", 0.1)
+    reporter = SlowReporter("running")
+    run = OnDask(reporter)
+    in_thread(lambda: run.says("started"))
+    assert reporter.busy.wait(timeout=10)
+    run.finish()
+    assert run.box["result"] == [{"0": 10}]
+    reporter.go_on.set()
+
+
+def test_a_reporter_can_cancel_the_run_when_it_hears_of_a_batch(batch_recorder):
+    class CancelAtOnce(type(batch_recorder)):
+        def batch_updated(self, batch):
+            super().batch_updated(batch)
+            ctx.cancel_in_flight()
+
+    reporter = CancelAtOnce()
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=reporter)
+    runner = FakeRunner(release=threading.Event()).install(ctx)
+    thread, box = in_thread(lambda: ctx.execute(circuits(3)))
+    thread.join(timeout=30)
+    assert not thread.is_alive() and isinstance(box["error"], RunCancelled)
+    assert len(runner.futures) == 1
+    assert said(reporter.updates(1), "status") == [("waiting",), ("cancelled",)]
+
+
+def test_events_from_many_threads_leave_every_batch_in_order(batch_recorder):
+    run = OnDask(batch_recorder, how_many=40, max_parallel=40)
+    events = [
+        (float(stamp), {"batch": run.runner.reports_as[index], "event": event, "worker": f"w{index}"})
+        for stamp, (event, index) in enumerate((event, index) for event in ("started", "ended") for index in range(40))
+    ]
+    # three clients, each of which passes on every event in order
+    clients = [in_thread(lambda: [batches.hear(event) for event in events])[0] for _ in range(3)]
+    for client in clients:
+        client.join(timeout=30)
+    run.finish()
+    for n in range(1, 41):
+        assert said(batch_recorder.updates(n), "status", "starts") == [
+            ("waiting", 0),
+            ("running", 1),
+            ("running", 1),
+            ("completed", 1),
+        ]
+
+
+def test_flow_batches_in_threads_are_reported(prefect_harness, batch_recorder):
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder, limits=limits(max_parallel=2))
+
+    def counts(circuit, shots, seed):
+        if circuit.name == "c0":  # goes on until the one behind it is through, and that was reported
+            wait_until(lambda: [b for b in batch_recorder.batches if b["n"] == 2 and b["finished_at"]], timeout=60)
+            time.sleep(0.5)
+        else:
+            time.sleep(0.5)  # long enough for the look a few times a second
+        return {"0": shots}
+
+    with fake_engine(counts):
+        run_in_flow(lambda: ctx.execute(circuits(2)))
+    first, second = batch_recorder.batches
+    assert said([first, second], "status", "worker", "starts") == [("completed", None, 1)] * 2
+    for batch in (first, second):
+        assert batch["submitted_at"] <= batch["started_at"] < batch["finished_at"]
+        assert "running" in [update["status"] for update in batch_recorder.updates(batch["n"])]
+        assert batch["finished_at"] - batch["started_at"] >= 0.45
+    # collected after the first, but known to have ended before it
+    assert second["finished_at"] < first["finished_at"] - 0.4
+
+
+def test_flow_a_batch_that_waited_for_a_thread_and_never_ran_is_cancelled(prefect_harness, batch_recorder):
+    from prefect.task_runners import ThreadPoolTaskRunner
+
+    switch, release = Switch(), threading.Event()
+
+    def held(circuit, shots, seed):
+        switch.on = True
+        release.wait(timeout=30)
+        return {"0": shots}
+
+    ctx = FlowContext(
+        BackendSpec(), shots=10, reporter=batch_recorder, is_cancelled=switch, limits=limits(max_parallel=2)
+    )
+
+    def body():
+        try:
+            return ctx.execute(circuits(3))
+        finally:
+            release.set()
+
+    with fake_engine(held), pytest.raises(RunCancelled):
+        run_in_flow(body, ThreadPoolTaskRunner(max_workers=1))
+    waited = batch_recorder.batches[-1]
+    assert (waited["status"], waited["started_at"], waited["starts"]) == ("cancelled", None, 0)
+    assert all(batch["status"] == "cancelled" for batch in batch_recorder.batches)

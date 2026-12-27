@@ -384,6 +384,77 @@ def test_dask_a_computing_batch_is_listed_until_it_ends_also_after_the_flow(pref
         assert left_by(5, lambda: not scheduler.tasks)
 
 
+def test_dask_every_batch_is_reported_with_its_worker(prefect_harness, batch_recorder):
+    """Two workers, and a second client of this process that listens too, as that of another run would."""
+    distributed = pytest.importorskip("distributed")
+    from prefect_dask import DaskTaskRunner
+
+    def counts(circuit, shots, seed):
+        time.sleep(0.05)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder, limits=limits(max_parallel=4))
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=False, dashboard_address=":0") as cluster,
+        distributed.Client(cluster.scheduler_address, set_as_default=False) as other,
+        fake_engine(counts),
+    ):
+        other.subscribe_topic(batches.TOPIC, batches.hear)
+        addresses = {worker.address for worker in cluster.workers.values()}
+        run_in_flow(lambda: ctx.execute(circuits(8)), DaskTaskRunner(address=cluster.scheduler_address))
+
+    assert [batch["n"] for batch in batch_recorder.batches] == list(range(1, 9))
+    for batch in batch_recorder.batches:
+        assert (batch["status"], batch["starts"]) == ("completed", 1)
+        assert batch["worker"] in addresses
+        assert batch["submitted_at"] <= batch["started_at"] < batch["finished_at"] <= time.time()
+        assert 0.05 <= batch["engine_seconds"]
+        said = [(update["status"], update["finished_at"] is not None) for update in batch_recorder.updates(batch["n"])]
+        assert said == [("waiting", False), ("running", False), ("running", True), ("completed", True)]
+
+
+def test_dask_a_batch_whose_worker_is_lost_is_reported_to_start_again(prefect_harness, batch_recorder):
+    distributed = pytest.importorskip("distributed")
+    from prefect_dask import DaskTaskRunner
+
+    release = threading.Event()
+    computing = threading.Semaphore(0)
+
+    def held(circuit, shots, seed):
+        computing.release()
+        release.wait(timeout=60)
+        return {"0": shots}
+
+    ctx = FlowContext(BackendSpec(), shots=10, reporter=batch_recorder)
+    outcome: dict = {}
+
+    def lose_the_worker(cluster):
+        try:
+            assert computing.acquire(timeout=60)
+            assert left_by(10, lambda: batch_recorder.batches[0]["worker"] is not None)
+            outcome["lost"] = batch_recorder.batches[0]["worker"]
+            cluster.sync(cluster.scheduler.remove_worker, outcome["lost"], stimulus_id="test")
+            assert computing.acquire(timeout=60)
+            assert left_by(10, lambda: batch_recorder.batches[0]["starts"] == 2)
+        finally:
+            release.set()
+
+    with (
+        distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=False, dashboard_address=":0") as cluster,
+        fake_engine(held),
+    ):
+        thread = threading.Thread(target=lose_the_worker, args=(cluster,), daemon=True)
+        thread.start()
+        counts = run_in_flow(lambda: ctx.execute(circuits(1)), DaskTaskRunner(address=cluster.scheduler_address))
+        thread.join(timeout=60)
+    assert counts == [{"0": 10}]
+    (batch,) = batch_recorder.batches
+    assert (batch["status"], batch["starts"]) == ("completed", 2)
+    assert batch["worker"] not in (None, outcome["lost"])
+    first_start = batch_recorder.updates(1)[1]["started_at"]
+    assert first_start < batch["started_at"] < batch["finished_at"]
+
+
 def test_dask_run_algorithm_with_the_stand_in_engine(prefect_harness, recorder):
     from qbitbridge.algorithms.runner import run_algorithm
 
