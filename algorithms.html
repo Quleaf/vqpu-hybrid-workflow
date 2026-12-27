@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="./">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Algorithm templates &#8212; QBitBridge 0.2.0 documentation</title>
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="_static/nature.css?v=279e0f84" />
+    <link rel="stylesheet" type="text/css" href="_static/graphviz.css?v=4ae1632d" />
+    <script src="_static/documentation_options.js?v=938c9ccc"></script>
+    <script src="_static/doctools.js?v=9bcbadda"></script>
+    <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Example Workflow" href="examples.html" />
+    <link rel="prev" title="Using QBitBridge" href="usage.html" /> 
+  </head><body>
+    <div class="related" role="navigation" aria-label="Related">
+      <h3>Navigation</h3>
+      <ul>
+        <li class="right" style="margin-right: 10px">
+          <a href="genindex.html" title="General Index"
+             accesskey="I">index</a></li>
+        <li class="right" >
+          <a href="py-modindex.html" title="Python Module Index"
+             >modules</a> |</li>
+        <li class="right" >
+          <a href="examples.html" title="Example Workflow"
+             accesskey="N">next</a> |</li>
+        <li class="right" >
+          <a href="usage.html" title="Using QBitBridge"
+             accesskey="P">previous</a> |</li>
+        <li class="nav-item nav-item-0"><a href="index.html">QBitBridge 0.2.0 documentation</a> &#187;</li>
+        <li class="nav-item nav-item-this"><a href="">Algorithm templates</a></li> 
+      </ul>
+    </div>  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          <div class="body" role="main">
+            
+  <section id="algorithm-templates">
+<span id="algorithms"></span><h1>Algorithm templates<a class="headerlink" href="#algorithm-templates" title="Link to this heading">¶</a></h1>
+<p>An algorithm template is a classic quantum algorithm packaged so that it can be listed, described,
+given parameters and run without writing a workflow. Each template describes itself: its parameters
+(as a JSON Schema, so a form can be generated from it), the results it produces, and the limits it
+runs within. Running one is a Prefect flow whose circuits go through the flow’s task runner, so the
+same template runs on a laptop or on the Dask workers of a cluster.</p>
+<p>Two sub-packages provide this:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">qbitbridge.sim</span></code> builds a simulator back end from a plain description and runs circuits on it.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms</span></code> holds the templates, their registry, the context a template runs in,
+and a command line.</p></li>
+</ul>
+<p>Install the simulator engines with the <code class="docutils literal notranslate"><span class="pre">sim</span></code> extra:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span><span class="s2">".[sim]"</span>
+</pre></div>
+</div>
+<p>The templates that ship with QBitBridge are:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 22.0%" />
+<col style="width: 12.0%" />
+<col style="width: 66.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Id</p></th>
+<th class="head"><p>Category</p></th>
+<th class="head"><p>What it does</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">bernstein-vazirani</span></code></p></td>
+<td><p>oracle</p></td>
+<td><p>Recovers a secret bitstring with one query to its oracle.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">grover</span></code></p></td>
+<td><p>search</p></td>
+<td><p>Finds marked bitstrings; runs one iteration count or a range of them and compares the measured
+success probability with what theory gives for a device without noise.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">qpe</span></code></p></td>
+<td><p>phase</p></td>
+<td><p>Estimates the phase of a phase gate; runs one size of counting register or a range of them and
+shows how the error changes as counting qubits are added. Without noise its bound halves with
+every qubit; on a noisy device it can grow.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">parameter-sweep</span></code></p></td>
+<td><p>sweep</p></td>
+<td><p>Runs a circuit of your own, written in OpenQASM 3, over a grid of values of one or two of its
+parameters and plots the probability of one measured bitstring.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">qaoa-maxcut</span></code></p></td>
+<td><p>variational</p></td>
+<td><p>Splits the nodes of a graph into two sides so that as many edges as possible cross: a layered
+circuit is tuned by a classical optimiser, then sampled, and the average cut is compared with the
+true maximum and with random guessing.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code></p></td>
+<td><p>variational</p></td>
+<td><p>Finds the ground-state energy of the hydrogen molecule on two qubits, at one bond length or
+along a scan of them, and compares it with the exact energy in the same small basis (STO-3G) and
+with the Hartree-Fock energy.</p></td>
+</tr>
+</tbody>
+</table>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Bitstrings follow Qiskit’s order everywhere: the rightmost character is qubit 0 (classical bit 0).
+A bitstring given as a parameter, such as a Bernstein-Vazirani secret or a Grover marked state,
+is written the same way as the keys of the counts it produces.</p>
+</div>
+<section id="running-a-template-from-the-command-line">
+<h2>Running a template from the command line<a class="headerlink" href="#running-a-template-from-the-command-line" title="Link to this heading">¶</a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>list<span class="w">                 </span><span class="c1"># a table of the templates</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>list<span class="w"> </span>--json<span class="w">          </span><span class="c1"># the whole catalogue as JSON</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>describe<span class="w"> </span>grover<span class="w">      </span><span class="c1"># one template: parameters, outputs, limits</span>
+
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>bernstein-vazirani<span class="w"> </span>--params<span class="w"> </span><span class="s1">'{"secret": "1011"}'</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>grover<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--params<span class="w"> </span><span class="s1">'{"num_qubits": 4, "marked": ["1011"], "iterations": {"min": 1, "max": 6}}'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--shots<span class="w"> </span><span class="m">2000</span><span class="w"> </span>--seed<span class="w"> </span><span class="m">7</span><span class="w"> </span>--out<span class="w"> </span>grover.json
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>qpe<span class="w"> </span>--params<span class="w"> </span><span class="s1">'{"phase": 0.3125, "counting_qubits": {"min": 2, "max": 6}}'</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>parameter-sweep<span class="w"> </span>--params<span class="w"> </span>@sweep.json<span class="w"> </span>--shots<span class="w"> </span><span class="m">2000</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>qaoa-maxcut<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--params<span class="w"> </span><span class="s1">'{"graph": {"kind": "ring", "nodes": 4}, "layers": 1}'</span><span class="w"> </span>--shots<span class="w"> </span><span class="m">4096</span>
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>vqe-h2<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--params<span class="w"> </span><span class="s1">'{"bond_length": {"start": 0.5, "stop": 2.0, "points": 4}}'</span><span class="w"> </span>--shots<span class="w"> </span><span class="m">8192</span><span class="w"> </span>--out<span class="w"> </span>h2.json
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">run</span></code> prints each step as it happens on standard error and writes one JSON object, to the file
+named by <code class="docutils literal notranslate"><span class="pre">--out</span></code> or to standard output:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>{
+  "outputs": {"success_curve": {...}, "counts": {...}, "best_iterations": {...}, ...},
+  "usage":   {"circuits": 6, "shots": 12000, "engine_seconds": ...},
+  "engine":  {"id": "aer", "version": "...", "device": "CPU", "precision": "double", ...}
+}
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">outputs</span></code> has one value per output the template declares (see <a class="reference internal" href="#output-types">Output types</a>), <code class="docutils literal notranslate"><span class="pre">usage</span></code> counts
+what the run executed, and <code class="docutils literal notranslate"><span class="pre">engine</span></code> names what ran it: the engine, its version, and the device,
+precision and simulation method its circuits ran with, and, from the process that ran them,
+<code class="docutils literal notranslate"><span class="pre">qiskit_version</span></code> and <code class="docutils literal notranslate"><span class="pre">batch_job_id</span></code> (the Slurm job that process was in, <code class="docutils literal notranslate"><span class="pre">null</span></code> outside one). No
+host name is written. <code class="docutils literal notranslate"><span class="pre">reported_by_engine</span></code> says whether the device and the method are the engine’s
+own words or, where it does not say, what was asked for (see <a class="reference internal" href="#algorithms-engines"><span class="std std-ref">Engines</span></a>).</p>
+<p><code class="docutils literal notranslate"><span class="pre">engine_seconds</span></code> is the time of all engine calls added up. It includes what an engine does before it
+simulates, such as starting a process or setting up a device, once for every batch of circuits, and
+batches that ran side by side each count in full. It can be more than the time the run took, and it
+does not say how fast an engine simulates.</p>
+<p>The options of <code class="docutils literal notranslate"><span class="pre">run</span></code> are:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 34.0%" />
+<col style="width: 66.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--params</span> <span class="pre">JSON</span></code></p></td>
+<td><p>The template’s parameters as a JSON object, or <code class="docutils literal notranslate"><span class="pre">&#64;FILE</span></code> to read them from a file.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--engine</span> <span class="pre">aer|qsimadv</span></code></p></td>
+<td><p>The simulation engine (see <a class="reference internal" href="#algorithms-engines"><span class="std std-ref">Engines</span></a>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--device</span> <span class="pre">CPU|GPU</span></code></p></td>
+<td><p>Where the engine runs.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--shots</span> <span class="pre">N</span></code></p></td>
+<td><p>Shots per circuit (default 1024).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--seed</span> <span class="pre">N</span></code></p></td>
+<td><p>Simulator seed, for repeatable counts.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--noise</span> <span class="pre">depolarizing:P1,P2</span></code></p></td>
+<td><p>Depolarising noise with probability <code class="docutils literal notranslate"><span class="pre">P1</span></code> after each one-qubit gate and <code class="docutils literal notranslate"><span class="pre">P2</span></code> after each
+two-qubit gate. Circuits are transpiled to <code class="docutils literal notranslate"><span class="pre">rz</span></code>, <code class="docutils literal notranslate"><span class="pre">sx</span></code>, <code class="docutils literal notranslate"><span class="pre">x</span></code> and <code class="docutils literal notranslate"><span class="pre">cx</span></code> first; the error
+is attached to <code class="docutils literal notranslate"><span class="pre">sx</span></code>, <code class="docutils literal notranslate"><span class="pre">x</span></code> and <code class="docutils literal notranslate"><span class="pre">cx</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--precision</span> <span class="pre">single|double</span></code></p></td>
+<td><p>Floating-point precision; the engine’s own default when omitted.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--option</span> <span class="pre">KEY=VALUE</span></code></p></td>
+<td><p>An engine-specific option, for example <code class="docutils literal notranslate"><span class="pre">--option</span> <span class="pre">sampling_mode=per_trajectory</span></code>. May be repeated.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--out</span> <span class="pre">FILE</span></code></p></td>
+<td><p>Write the result to a file.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--cluster</span> <span class="pre">NAME_OR_YAML</span></code> and <code class="docutils literal notranslate"><span class="pre">--runner</span> <span class="pre">NAME</span></code></p></td>
+<td><p>Run the circuits on a cluster (see below).</p></td>
+</tr>
+</tbody>
+</table>
+<p>The exit status is 0 on success, 2 when the command line or the parameters cannot be used, and 1
+when the run itself fails.</p>
+<p>A Prefect API is needed to run a flow. If <code class="docutils literal notranslate"><span class="pre">PREFECT_API_URL</span></code> is set it is used; otherwise a local
+run starts Prefect’s own temporary server for the duration of the command.</p>
+<section id="on-a-cluster">
+<h3>On a cluster<a class="headerlink" href="#on-a-cluster" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">--cluster</span></code> takes the name of a cluster specification, or the path of one, exactly as
+<code class="xref py py-func docutils literal notranslate"><span class="pre">qbitbridge.clusters.get_dask_runners()</span></code> does (see <a class="reference internal" href="usage.html#usage"><span class="std std-ref">Using QBitBridge</span></a>). The specification’s task runner
+named by <code class="docutils literal notranslate"><span class="pre">--runner</span></code> (default <code class="docutils literal notranslate"><span class="pre">circuit</span></code>) becomes the flow’s task runner, so every circuit batch is
+a task on a Dask worker started through Slurm or PBS:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">PREFECT_API_URL</span><span class="o">=</span>http://&lt;prefect-host&gt;:4200/api
+python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>grover<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--params<span class="w"> </span><span class="s1">'{"num_qubits": 10, "marked": ["1011001110"]}'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--device<span class="w"> </span>GPU<span class="w"> </span>--cluster<span class="w"> </span>workflow/clusters/example.yaml<span class="w"> </span>--runner<span class="w"> </span>circuit
+</pre></div>
+</div>
+<p>The workers must be able to reach the Prefect server, so a cluster run requires <code class="docutils literal notranslate"><span class="pre">PREFECT_API_URL</span></code>;
+the temporary server of a local run is not reachable from other nodes. The workers also need the
+same Python environment as the command: QBitBridge, Qiskit and the engine.</p>
+</section>
+<section id="sweeping-a-circuit-of-your-own">
+<h3>Sweeping a circuit of your own<a class="headerlink" href="#sweeping-a-circuit-of-your-own" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">parameter-sweep</span></code> takes its circuit as OpenQASM 3 text, so its parameters are easiest to keep in a
+file. The circuit names its free parameters with <code class="docutils literal notranslate"><span class="pre">input</span> <span class="pre">float</span></code>; one or two of them are swept, and
+any others are given a value in <code class="docutils literal notranslate"><span class="pre">fixed</span></code>:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"circuit"</span><span class="p">:</span><span class="w"> </span><span class="s2">"OPENQASM 3.0;\ninclude \"stdgates.inc\";\ninput float theta;\ninput float phi;\nqubit[2] q;\nbit[2] c;\nry(theta) q[0];\nry(phi) q[1];\nc[0] = measure q[0];\nc[1] = measure q[1];\n"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"sweep"</span><span class="p">:</span><span class="w"> </span><span class="p">[{</span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"theta"</span><span class="p">,</span><span class="w"> </span><span class="nt">"start"</span><span class="p">:</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="nt">"stop"</span><span class="p">:</span><span class="w"> </span><span class="mf">3.141592653589793</span><span class="p">,</span><span class="w"> </span><span class="nt">"points"</span><span class="p">:</span><span class="w"> </span><span class="mi">9</span><span class="p">}],</span>
+<span class="w">  </span><span class="nt">"fixed"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"phi"</span><span class="p">:</span><span class="w"> </span><span class="mf">0.5</span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"observe"</span><span class="p">:</span><span class="w"> </span><span class="s2">"01"</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>qbitbridge.algorithms<span class="w"> </span>run<span class="w"> </span>parameter-sweep<span class="w"> </span>--params<span class="w"> </span>@sweep.json<span class="w"> </span>--shots<span class="w"> </span><span class="m">2000</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">observe</span></code> is the measured bitstring whose probability is reported, with one character per classical
+bit of the circuit and classical bit 0 on the right. With one swept parameter the result is one curve;
+with two, every combination is run and there is one curve per value of the second parameter, which
+may have at most 8 values.</p>
+<p>The circuit runs gate for gate. It is placed on the device and translated into its gates, but nothing is
+cancelled or merged on the way, so a gate followed by its inverse, or a long row of the same gate, shows
+the noise it collects.</p>
+<p>A gate the text defines does what its body says, whatever it is called: Qiskit and the engines know many
+gates by name, <code class="docutils literal notranslate"><span class="pre">rzz</span></code> for example, and would otherwise run theirs. Such a gate therefore gets an underscore
+at the end of its name, which the <code class="docutils literal notranslate"><span class="pre">circuit</span></code> output shows. <code class="docutils literal notranslate"><span class="pre">id</span></code> stays an identity, so it has the noise the
+device has for one.</p>
+<p>The text is checked before it becomes a circuit:</p>
+<ul class="simple">
+<li><p>it is OpenQASM 3: a version header, if there is one, says <code class="docutils literal notranslate"><span class="pre">OPENQASM</span> <span class="pre">3;</span></code>, <code class="docutils literal notranslate"><span class="pre">3.0</span></code> or <code class="docutils literal notranslate"><span class="pre">3.1</span></code>. A
+text without a header is read as OpenQASM 3;</p></li>
+<li><p>the only file it may include is <code class="docutils literal notranslate"><span class="pre">stdgates.inc</span></code>, and the word <code class="docutils literal notranslate"><span class="pre">include</span></code> may appear nowhere else,
+not even in a comment;</p></li>
+<li><p>every <code class="docutils literal notranslate"><span class="pre">input</span></code> parameter is either swept or fixed, and every swept or fixed name is declared;</p></li>
+<li><p>it measures at least one qubit into a classical bit;</p></li>
+<li><p>it has at most 20 000 characters, declares at most 10 000 qubits and classical bits, and comes to
+at most 20 000 operations once its gate definitions are expanded, its modifiers applied and its <code class="docutils literal notranslate"><span class="pre">for</span></code>
+loops unrolled. Register sizes, loop ranges and numbers of controls are written as plain whole numbers,
+and <code class="docutils literal notranslate"><span class="pre">while</span></code> loops are not supported;</p></li>
+<li><p>modifiers count what they build. Controls on a gate the text defines are put on each of its operations,
+which then counts 8 times, and 8 times for every control if the gate contains rotations. <code class="docutils literal notranslate"><span class="pre">pow</span></code> works out
+a matrix and counts as its entries: it applies to gates of at most 7 qubits, controls included, and goes
+in front of the controls: <code class="docutils literal notranslate"><span class="pre">pow(2)</span> <span class="pre">&#64;</span> <span class="pre">ctrl</span> <span class="pre">&#64;</span> <span class="pre">g</span></code>, not <code class="docutils literal notranslate"><span class="pre">ctrl</span> <span class="pre">&#64;</span> <span class="pre">pow(2)</span> <span class="pre">&#64;</span> <span class="pre">g</span></code>;</p></li>
+<li><p>no angle has more than 100 terms (names and numbers) once the gate definitions are expanded. A
+definition that passes <code class="docutils literal notranslate"><span class="pre">a</span> <span class="pre">+</span> <span class="pre">a</span> <span class="pre">/</span> <span class="pre">3</span></code> on to another one doubles the angle, so a chain of seven such
+definitions is already over the limit. A part of an angle made of numbers alone counts as one term.</p></li>
+</ul>
+<p>These bounds are worked out from the text before anything is built, and a text that breaks one is
+refused with a sentence that says which. They cannot foresee everything: some angles of a dozen terms
+take the symbol algebra underneath Qiskit minutes to simplify. Therefore the text is read, and the
+parameters are set at every point of the grid, in a separate process
+(<code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms.text_reader</span></code>), which the operating system stops after 30 seconds of reading
+or 60 seconds of setting the parameters, and which may use 2 GB of memory. The time it takes that
+process to start does not count. It gets the text on its standard input and none of the environment of
+the process that started it except how to find libraries, and it answers with circuits in which every
+angle is a number. The process that runs the template never holds a user’s expression, so no text can
+keep its other threads waiting.</p>
+<p>A <code class="docutils literal notranslate"><span class="pre">for</span></code> loop that uses its variable in an angle is written out before it runs; other loops are kept.</p>
+<p>Each of the two requests, one for the plan and one for the run, costs about half a second for
+starting Python and importing Qiskit, plus the time it takes to read the text (about four seconds for
+the longest one allowed). The facts the plan needs are remembered for the last few texts.</p>
+<p>Reading OpenQASM 3 needs the <code class="docutils literal notranslate"><span class="pre">qiskit-qasm3-import</span></code> and <code class="docutils literal notranslate"><span class="pre">openqasm3</span></code> packages. The <code class="docutils literal notranslate"><span class="pre">sim</span></code> extra
+installs both, at the versions the template is tested with.</p>
+</section>
+</section>
+<section id="running-a-template-from-python">
+<h2>Running a template from Python<a class="headerlink" href="#running-a-template-from-python" title="Link to this heading">¶</a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.sim</span><span class="w"> </span><span class="kn">import</span> <span class="n">BackendSpec</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.algorithms</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlowContext</span><span class="p">,</span> <span class="n">LoggingReporter</span><span class="p">,</span> <span class="n">run_algorithm</span>
+
+<span class="n">ctx</span> <span class="o">=</span> <span class="n">FlowContext</span><span class="p">(</span>
+    <span class="n">backend</span><span class="o">=</span><span class="n">BackendSpec</span><span class="p">(</span><span class="n">engine</span><span class="o">=</span><span class="s2">"aer"</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"CPU"</span><span class="p">,</span> <span class="n">seed</span><span class="o">=</span><span class="mi">7</span><span class="p">),</span>
+    <span class="n">shots</span><span class="o">=</span><span class="mi">2000</span><span class="p">,</span>
+    <span class="n">reporter</span><span class="o">=</span><span class="n">LoggingReporter</span><span class="p">(),</span>
+<span class="p">)</span>
+<span class="n">outputs</span> <span class="o">=</span> <span class="n">run_algorithm</span><span class="p">(</span><span class="s2">"bernstein-vazirani"</span><span class="p">,</span> <span class="p">{</span><span class="s2">"secret"</span><span class="p">:</span> <span class="s2">"1011"</span><span class="p">},</span> <span class="n">ctx</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">outputs</span><span class="p">[</span><span class="s2">"recovered"</span><span class="p">])</span>            <span class="c1"># {"value": "1011", "unit": None}</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">ctx</span><span class="o">.</span><span class="n">usage</span><span class="p">)</span>                       <span class="c1"># {"circuits": 1, "shots": 2000, "engine_seconds": ...}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">run_algorithm(algorithm_id,</span> <span class="pre">params,</span> <span class="pre">ctx,</span> <span class="pre">task_runner=None)</span></code> validates the parameters, asks the
+template for its plan, checks the plan against the limits, runs the template as a Prefect flow and
+returns its outputs. Pass a <code class="docutils literal notranslate"><span class="pre">DaskTaskRunner</span></code> as <code class="docutils literal notranslate"><span class="pre">task_runner</span></code> to run the circuits on a Dask
+cluster. It raises <code class="docutils literal notranslate"><span class="pre">ParamError</span></code> for a bad parameter, <code class="docutils literal notranslate"><span class="pre">LimitExceeded</span></code> when the run needs more than
+the limits allow, <code class="docutils literal notranslate"><span class="pre">RunCancelled</span></code> when the run is cancelled, and <code class="docutils literal notranslate"><span class="pre">EngineUnavailable</span></code> or
+<code class="docutils literal notranslate"><span class="pre">EngineRunError</span></code> when the engine cannot run or fails.</p>
+<p>The <code class="xref py py-class docutils literal notranslate"><span class="pre">FlowContext</span></code> carries what is specific to one run. Use a new one for every run.</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 22.0%" />
+<col style="width: 78.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code></p></td>
+<td><p>A <code class="docutils literal notranslate"><span class="pre">BackendSpec</span></code>: how circuits are simulated.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">shots</span></code></p></td>
+<td><p>Shots per circuit.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">reporter</span></code></p></td>
+<td><p>Receives <code class="docutils literal notranslate"><span class="pre">step_started</span></code>, <code class="docutils literal notranslate"><span class="pre">step_updated</span></code>, <code class="docutils literal notranslate"><span class="pre">step_finished</span></code> and <code class="docutils literal notranslate"><span class="pre">output</span></code> calls as the run
+progresses. <code class="docutils literal notranslate"><span class="pre">NullReporter</span></code> (the default) ignores them, <code class="docutils literal notranslate"><span class="pre">LoggingReporter</span></code> logs them. Steps
+are reported from the flow body on the driver, never from a worker, so a reporter can be any
+ordinary object. With the optional method <code class="docutils literal notranslate"><span class="pre">batch_updated</span></code> it is also told where and when the
+circuits ran (see <a class="reference internal" href="#algorithms-batches"><span class="std std-ref">What ran where</span></a>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">is_cancelled</span></code></p></td>
+<td><p>A function that returns <code class="docutils literal notranslate"><span class="pre">True</span></code> once the run should stop. It is checked before each step,
+before every batch is submitted, while a batch is awaited and after every batch, the last one
+included. Once it has been seen to be true, no further batch is submitted.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">limits</span></code></p></td>
+<td><p>The <code class="docutils literal notranslate"><span class="pre">Limits</span></code> in effect. <code class="docutils literal notranslate"><span class="pre">None</span></code> means the template’s own.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">usage</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;circuits&quot;,</span> <span class="pre">&quot;shots&quot;,</span> <span class="pre">&quot;engine_seconds&quot;}</span></code>, kept up to date while the run executes circuits.
+<code class="docutils literal notranslate"><span class="pre">engine_seconds</span></code> adds up all engine calls, their start-up included.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Two more attributes are filled in by the run and are not constructor arguments: <code class="docutils literal notranslate"><span class="pre">ctx.flow_run_id</span></code>
+is the id of the Prefect flow run, as a string, from the moment the flow starts (<code class="docutils literal notranslate"><span class="pre">None</span></code> before),
+and <code class="docutils literal notranslate"><span class="pre">ctx.engine_info</span></code> says which engine ran the circuits and in which version, on which device, with
+which method and in which precision, together with the Qiskit version and the batch job id of the
+process that ran the latest batch. Circuits of one run may run differently: an engine can pick a method
+for each. Device, method and precision then name everything that occurred, joined by <code class="docutils literal notranslate"><span class="pre">+</span></code>.</p>
+<p>Two methods are for whoever owns the Dask cluster a run uses. <code class="docutils literal notranslate"><span class="pre">ctx.in_flight_keys()</span></code> returns the
+Dask keys of the circuit batches that have been submitted and have not finished; it is empty when
+the task runner is not Dask. <code class="docutils literal notranslate"><span class="pre">ctx.cancel_in_flight()</span></code> asks those batches to cancel and makes the
+run raise <code class="docutils literal notranslate"><span class="pre">RunCancelled</span></code> promptly. Both methods may be called from another thread, and also after
+the run has ended.</p>
+<p>What a cancellation does to a run’s batches depends on how far each one has got. The same holds for a
+run whose time budget ends, or one of whose batches fails:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 30.0%" />
+<col style="width: 70.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>The batch is</p></th>
+<th class="head"><p>After <code class="docutils literal notranslate"><span class="pre">cancel_in_flight()</span></code> has returned, or the run has raised</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>not submitted yet</p></td>
+<td><p>It is never submitted. This is guaranteed.</p></td>
+</tr>
+<tr class="row-odd"><td><p>submitted and still queued</p></td>
+<td><p>It has been asked to cancel, and usually does not start. This is best effort: a task Dask had
+already dispatched to a worker, behind one that is running there, can still start if the
+worker gets to it before the cancellation does.</p></td>
+</tr>
+<tr class="row-even"><td><p>computing</p></td>
+<td><p>It is not interrupted and runs to its end. Dask cannot interrupt a running task.
+<code class="docutils literal notranslate"><span class="pre">in_flight_keys()</span></code> lists it until then, also when the run has long raised.</p></td>
+</tr>
+</tbody>
+</table>
+<p>The results of batches that start or finish after that are discarded: they are not returned and not
+counted in <code class="docutils literal notranslate"><span class="pre">usage</span></code>. Stopping the compute itself means stopping the workers, which is up to the owner
+of the cluster and goes in this order:</p>
+<ol class="arabic simple">
+<li><p>Take <code class="docutils literal notranslate"><span class="pre">ctx.in_flight_keys()</span></code> and ask the scheduler which workers hold these keys. A scheduler
+forgets a key as soon as it is cancelled, so this comes first.</p></li>
+<li><p>Call <code class="docutils literal notranslate"><span class="pre">ctx.cancel_in_flight()</span></code>. Without it Dask would give the batch of a stopped worker to another
+one.</p></li>
+<li><p>Stop those of the workers that are still computing one of the keys.</p></li>
+</ol>
+<p>To follow the batches a run has left behind, the context opens a small Dask client of its own when the
+run gives up on them. It closes as soon as the last of them has finished.</p>
+<section id="what-ran-where">
+<span id="algorithms-batches"></span><h3>What ran where<a class="headerlink" href="#what-ran-where" title="Link to this heading">¶</a></h3>
+<p>A reporter can have one more method, <code class="docutils literal notranslate"><span class="pre">batch_updated(batch)</span></code>, so that whoever started the run can show
+what ran where. It is called when a batch of circuits is submitted and whenever something about it
+changes. <code class="docutils literal notranslate"><span class="pre">batch</span></code> is always the full state of the batch and never a difference:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 22.0%" />
+<col style="width: 78.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Key</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">n</span></code></p></td>
+<td><p>Number of the batch within the run, from 1, in order of submission.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">step</span></code></p></td>
+<td><p>Number of the innermost step that was open when the batch was submitted, or <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">first_circuit</span></code>, <code class="docutils literal notranslate"><span class="pre">circuits</span></code></p></td>
+<td><p>Index of its first circuit within the run, from 0, and how many it holds.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">qubits</span></code>, <code class="docutils literal notranslate"><span class="pre">shots</span></code></p></td>
+<td><p>Width of its widest circuit, as the template built it, and shots per circuit.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">status</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;waiting&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;running&quot;</span></code>, and in the end <code class="docutils literal notranslate"><span class="pre">&quot;completed&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;failed&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;cancelled&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">submitted_at</span></code>, <code class="docutils literal notranslate"><span class="pre">started_at</span></code>, <code class="docutils literal notranslate"><span class="pre">finished_at</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">time.time()</span></code> of the driver, or <code class="docutils literal notranslate"><span class="pre">None</span></code>. What a worker reports counts from the moment the driver
+hears it, so the clocks of different hosts are never compared.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">worker</span></code></p></td>
+<td><p>Dask address of the worker that has (last) started it. <code class="docutils literal notranslate"><span class="pre">None</span></code> outside Dask.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">starts</span></code></p></td>
+<td><p>How often it was started. Dask starts the batch of a lost worker again on another one, and
+<code class="docutils literal notranslate"><span class="pre">started_at</span></code> and <code class="docutils literal notranslate"><span class="pre">worker</span></code> are then the new ones.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engine_seconds</span></code></p></td>
+<td><p>How long the engine call took. <code class="docutils literal notranslate"><span class="pre">None</span></code> until the batch is completed.</p></td>
+</tr>
+</tbody>
+</table>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">class</span><span class="w"> </span><span class="nc">Watcher</span><span class="p">(</span><span class="n">NullReporter</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">batch_updated</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">batch</span><span class="p">):</span>
+        <span class="nb">print</span><span class="p">(</span><span class="n">batch</span><span class="p">[</span><span class="s2">"n"</span><span class="p">],</span> <span class="n">batch</span><span class="p">[</span><span class="s2">"status"</span><span class="p">],</span> <span class="n">batch</span><span class="p">[</span><span class="s2">"worker"</span><span class="p">])</span>
+</pre></div>
+</div>
+<p>A batch is completed when its result has been collected. Results are collected in the order of submission,
+so a worker can be through with a batch before that: the batch is then still <code class="docutils literal notranslate"><span class="pre">&quot;running&quot;</span></code> and has its
+<code class="docutils literal notranslate"><span class="pre">finished_at</span></code>. The batch whose error ends the run is failed. The others that are out when a run ends early
+are cancelled, although one that is computing runs to its end. Nothing is said about a batch after that.</p>
+<p>A start that was not heard of follows from the time the batch says it was at work, and is <code class="docutils literal notranslate"><span class="pre">None</span></code> when it
+does not say. Prefect’s own task runners are asked a few times per second which batches are running, so there
+a start is first reported a little late and corrected when the result is in.</p>
+<p>The method is called by whichever thread learns of a change, and under Dask that is mostly the event loop of
+the Dask client. It must not block, and it must not call <code class="docutils literal notranslate"><span class="pre">ctx</span></code> from there. Calls never overlap, and
+the updates of each batch arrive in order. When <code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code> returns or raises, the last update about its
+batches has been delivered. An exception in the method is logged and does not harm the run.</p>
+<p><code class="docutils literal notranslate"><span class="pre">LoggingReporter</span></code> logs these updates at debug level.</p>
+</section>
+<section id="the-time-budget">
+<h3>The time budget<a class="headerlink" href="#the-time-budget" title="Link to this heading">¶</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">limits.max_run_seconds</span></code> is counted from the moment the first circuit of the run starts to compute.
+Waiting for the first worker, which on a busy cluster can take hours, does not use any of it; what
+comes after that moment does, a later wait for a worker included. When the budget ends while circuits
+are out or still to be submitted, the run raises <code class="docutils literal notranslate"><span class="pre">LimitExceeded</span></code>: it stops waiting, cancels the batches
+that have not started, and submits no more. As after a cancellation, a batch that is computing runs to
+its end unless its worker is stopped, and is listed by <code class="docutils literal notranslate"><span class="pre">in_flight_keys()</span></code> until then. The budget is not
+looked at once the last circuit has returned, so a run whose results are in is never failed for being late.</p>
+<p>How the start is learned depends on the task runner. Prefect’s own runners can tell whether a batch is
+running. A Dask future cannot: it looks the same whether its task is queued or computing. There, the
+circuit task writes an event to Dask’s event log as it starts and another when it ends, which the
+scheduler passes on to the driver. Every batch also reports with its result how long it was at work,
+which gives the start in hindsight where neither is available. All of it is put on the driver’s clock, so
+the clocks of different hosts are never compared.</p>
+</section>
+</section>
+<section id="engines">
+<span id="algorithms-engines"></span><h2>Engines<a class="headerlink" href="#engines" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">qbitbridge.sim</span></code> runs circuits on one of two engines, chosen by <code class="docutils literal notranslate"><span class="pre">BackendSpec.engine</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">aer</span></code>: Qiskit Aer (<code class="docutils literal notranslate"><span class="pre">qiskit_aer.AerSimulator</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">qsimadv</span></code>: the qsimadv simulator, through its <code class="docutils literal notranslate"><span class="pre">qsimadv_aer</span></code> front end. It needs the
+<code class="docutils literal notranslate"><span class="pre">qsimadv_aer</span></code> package and a <code class="docutils literal notranslate"><span class="pre">qsimadv</span></code> executable, found on <code class="docutils literal notranslate"><span class="pre">PATH</span></code> or through the
+<code class="docutils literal notranslate"><span class="pre">QSIMADV_BIN</span></code> environment variable.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">probe_engines()</span></code> reports the engines that can really run in the current environment, with their
+versions, devices and methods. For <code class="docutils literal notranslate"><span class="pre">aer</span></code> the devices are the ones the simulator itself lists. For
+<code class="docutils literal notranslate"><span class="pre">qsimadv</span></code> each device is proven by running a minimal circuit on it, once per process, and only the
+devices that ran are listed; setting the environment variable <code class="docutils literal notranslate"><span class="pre">QBB_QSIMADV_DEVICES</span></code> (<code class="docutils literal notranslate"><span class="pre">CPU</span></code>,
+<code class="docutils literal notranslate"><span class="pre">GPU</span></code> or <code class="docutils literal notranslate"><span class="pre">CPU,GPU</span></code>) states them instead and skips that run.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.sim</span><span class="w"> </span><span class="kn">import</span> <span class="n">BackendSpec</span><span class="p">,</span> <span class="n">probe_engines</span><span class="p">,</span> <span class="n">run_circuits</span>
+
+<span class="k">for</span> <span class="n">engine</span> <span class="ow">in</span> <span class="n">probe_engines</span><span class="p">():</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">engine</span><span class="o">.</span><span class="n">to_dict</span><span class="p">())</span>
+
+<span class="n">result</span> <span class="o">=</span> <span class="n">run_circuits</span><span class="p">(</span><span class="n">BackendSpec</span><span class="p">(</span><span class="n">engine</span><span class="o">=</span><span class="s2">"aer"</span><span class="p">,</span> <span class="n">seed</span><span class="o">=</span><span class="mi">7</span><span class="p">),</span> <span class="p">[</span><span class="n">circuit</span><span class="p">],</span> <span class="n">shots</span><span class="o">=</span><span class="mi">1024</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">counts</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">result</span><span class="o">.</span><span class="n">seconds</span><span class="p">,</span> <span class="n">result</span><span class="o">.</span><span class="n">engine_version</span><span class="p">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">result.device</span></code>, <code class="docutils literal notranslate"><span class="pre">result.precision</span></code> and <code class="docutils literal notranslate"><span class="pre">result.metadata[&quot;method&quot;]</span></code> say what ran, which can differ
+from what the spec asked for. Aer, for example, runs a Clifford circuit on <code class="docutils literal notranslate"><span class="pre">automatic</span></code> with its
+stabilizer method, which has no GPU version, whatever device was asked for. The device and the method
+are read from what the engine reports about each circuit, and the precision from the options its back
+end ran with.
+Circuits that ran differently are all named, joined by <code class="docutils literal notranslate"><span class="pre">+</span></code> in alphabetical order, as in
+<code class="docutils literal notranslate"><span class="pre">&quot;stabilizer+statevector&quot;</span></code>. An engine that does not report them leaves what was asked for, and then
+<code class="docutils literal notranslate"><span class="pre">result.metadata[&quot;reported_by_engine&quot;]</span></code> is <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p>
+<p>Every key of <code class="docutils literal notranslate"><span class="pre">result.counts[i]</span></code> is one bitstring with a character per classical bit of circuit
+<code class="docutils literal notranslate"><span class="pre">i</span></code>, the rightmost being classical bit 0, without spaces between classical registers. That holds
+for a circuit whose classical bits are partly in registers and partly not, too: Qiskit’s own
+<code class="docutils literal notranslate"><span class="pre">Result.get_counts</span></code> cuts the keys of such a circuit short, so the counts are read from the result
+as it stores them (<code class="docutils literal notranslate"><span class="pre">qbitbridge.sim.run.normalise_counts</span></code>).</p>
+<p>A <code class="docutils literal notranslate"><span class="pre">BackendSpec</span></code> is plain data that survives being pickled and sent to a worker:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 22.0%" />
+<col style="width: 78.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Field</p></th>
+<th class="head"><p>Meaning</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engine</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;aer&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;qsimadv&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">method</span></code></p></td>
+<td><p>Simulation method, named as Qiskit Aer names them (default <code class="docutils literal notranslate"><span class="pre">&quot;automatic&quot;</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">device</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;CPU&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;GPU&quot;</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">precision</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;single&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;double&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">None</span></code> for the engine’s default. The defaults differ between
+engines and devices; the precision that was used is reported in the result.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">noise_model</span></code></p></td>
+<td><p>A <code class="docutils literal notranslate"><span class="pre">qiskit_aer.noise.NoiseModel</span></code>, or <code class="docutils literal notranslate"><span class="pre">None</span></code> for an ideal run.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">basis_gates</span></code>, <code class="docutils literal notranslate"><span class="pre">coupling_map</span></code></p></td>
+<td><p>A transpile target, or <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">seed</span></code></p></td>
+<td><p>Simulator seed. Circuit <code class="docutils literal notranslate"><span class="pre">i</span></code> of one <code class="docutils literal notranslate"><span class="pre">run_circuits</span></code> call runs with <code class="docutils literal notranslate"><span class="pre">seed</span> <span class="pre">+</span> <span class="pre">i</span></code>; within a
+template run, circuit number <code class="docutils literal notranslate"><span class="pre">n</span></code> of the whole run runs with <code class="docutils literal notranslate"><span class="pre">seed</span> <span class="pre">+</span> <span class="pre">n</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">options</span></code></p></td>
+<td><p>Engine-specific options passed to the back end as they are, for example
+<code class="docutils literal notranslate"><span class="pre">{&quot;sampling_mode&quot;:</span> <span class="pre">&quot;per_trajectory&quot;}</span></code> or <code class="docutils literal notranslate"><span class="pre">{&quot;timeout&quot;:</span> <span class="pre">600}</span></code> for <code class="docutils literal notranslate"><span class="pre">qsimadv</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">prepare</span></code></p></td>
+<td><p>An optional device hook, described below.</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">run_circuits</span></code> works in one of two modes:</p>
+<ul class="simple">
+<li><p><strong>Without a hook.</strong> Each circuit is transpiled to <code class="docutils literal notranslate"><span class="pre">basis_gates</span></code> / <code class="docutils literal notranslate"><span class="pre">coupling_map</span></code> when either is
+set, with light optimisation. Otherwise a circuit is decomposed only as far as it must be: to the
+noise model’s gates when there is a noise model (a noise model is keyed on gate names), and to gates
+the engine accepts.
+All circuits then run on one back end built with <code class="docutils literal notranslate"><span class="pre">noise_model</span></code>.</p></li>
+<li><p><strong>With a hook.</strong> <code class="docutils literal notranslate"><span class="pre">prepare(circuit,</span> <span class="pre">shots)</span></code> is called for each circuit and returns the circuit to
+run and the noise model to run it with. The returned circuit runs as it is, and nothing else is
+transpiled. This is for callers that own a device model: the noise model depends on the layout the
+routing chose, so it has to be built per circuit. The hook must be picklable, and an exception it
+raises propagates unchanged.</p></li>
+</ul>
+<p>A circuit whose <code class="docutils literal notranslate"><span class="pre">metadata[&quot;preserve_gates&quot;]</span></code> is true runs <strong>gate for gate</strong>: it is placed, routed and
+translated to the gates of its target, and no gate is cancelled or merged with another. A circuit that is on
+its target already is not touched. Without a hook <code class="docutils literal notranslate"><span class="pre">run_circuits</span></code> sees to this; a <code class="docutils literal notranslate"><span class="pre">prepare</span></code> hook gets the
+circuit with its metadata and is expected to do the same.</p>
+<p>An engine failure is raised as <code class="docutils literal notranslate"><span class="pre">EngineRunError</span></code>, which carries the engine’s own <code class="docutils literal notranslate"><span class="pre">code</span></code>,
+<code class="docutils literal notranslate"><span class="pre">family</span></code>, <code class="docutils literal notranslate"><span class="pre">reason</span></code> and <code class="docutils literal notranslate"><span class="pre">hint</span></code> when the engine reports them.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>With a noise model, <code class="docutils literal notranslate"><span class="pre">qsimadv</span></code> samples in its <code class="docutils literal notranslate"><span class="pre">&quot;average&quot;</span></code> mode unless told otherwise, which is
+not the same statistical procedure as one noise trajectory per shot. Set
+<code class="docutils literal notranslate"><span class="pre">options={&quot;sampling_mode&quot;:</span> <span class="pre">&quot;per_trajectory&quot;}</span></code> to get one trajectory per shot. The mode that was
+used is reported in <code class="docutils literal notranslate"><span class="pre">RunResult.metadata[&quot;sampling_mode&quot;]</span></code>.</p>
+</div>
+</section>
+<section id="output-types">
+<h2>Output types<a class="headerlink" href="#output-types" title="Link to this heading">¶</a></h2>
+<p>A template declares its outputs, each with one of six types. The type fixes the shape of the value,
+and every value is JSON-serialisable:</p>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 14.0%" />
+<col style="width: 86.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Type</p></th>
+<th class="head"><p>Value</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">counts</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;counts&quot;:</span> <span class="pre">{&quot;&lt;bitstring&gt;&quot;:</span> <span class="pre">int},</span> <span class="pre">&quot;shots&quot;:</span> <span class="pre">int}</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">series</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;x_label&quot;:</span> <span class="pre">str,</span> <span class="pre">&quot;y_label&quot;:</span> <span class="pre">str,</span> <span class="pre">&quot;series&quot;:</span> <span class="pre">[{&quot;name&quot;:</span> <span class="pre">str,</span> <span class="pre">&quot;x&quot;:</span> <span class="pre">[number],</span> <span class="pre">&quot;y&quot;:</span> <span class="pre">[number]}]}</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">table</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;columns&quot;:</span> <span class="pre">[str],</span> <span class="pre">&quot;rows&quot;:</span> <span class="pre">[[str</span> <span class="pre">|</span> <span class="pre">number</span> <span class="pre">|</span> <span class="pre">bool</span> <span class="pre">|</span> <span class="pre">null]]}</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">scalar</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;value&quot;:</span> <span class="pre">number</span> <span class="pre">|</span> <span class="pre">str</span> <span class="pre">|</span> <span class="pre">bool,</span> <span class="pre">&quot;unit&quot;:</span> <span class="pre">str</span> <span class="pre">|</span> <span class="pre">null}</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">text</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;text&quot;:</span> <span class="pre">str}</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">circuit</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">{&quot;qasm3&quot;:</span> <span class="pre">str,</span> <span class="pre">&quot;num_qubits&quot;:</span> <span class="pre">int,</span> <span class="pre">&quot;depth&quot;:</span> <span class="pre">int}</span></code>. For every template this is the logical
+circuit, before it is placed on the qubits of a device and translated into the device’s gates;
+what an engine ran can be wider and deeper.</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms.outputs</span></code> has a constructor for each type (<code class="docutils literal notranslate"><span class="pre">counts_value</span></code>,
+<code class="docutils literal notranslate"><span class="pre">series_value</span></code>, <code class="docutils literal notranslate"><span class="pre">table_value</span></code>, <code class="docutils literal notranslate"><span class="pre">scalar_value</span></code>, <code class="docutils literal notranslate"><span class="pre">text_value</span></code>, <code class="docutils literal notranslate"><span class="pre">circuit_value</span></code>), and
+<code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms.base.validate_output</span></code> checks a value against its type. <code class="docutils literal notranslate"><span class="pre">run_algorithm</span></code>
+applies that check to everything a template returns, so a malformed output never leaves a run.</p>
+</section>
+<section id="variational-templates">
+<h2>Variational templates<a class="headerlink" href="#variational-templates" title="Link to this heading">¶</a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">qaoa-maxcut</span></code> and <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code> repeat a loop: run circuits, work out a number from the counts, let a
+classical optimiser choose the next parameters. A run of either reports one step per optimiser
+iteration, whose detail carries the iteration number and the value that was measured (<code class="docutils literal notranslate"><span class="pre">objective</span></code>).
+The curve is published again after every iteration, or, in a scan of <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code>, the curve and the
+table after every bond length, so the progress can be watched while a run is under way.</p>
+<ul class="simple">
+<li><p><strong>Optimisers.</strong> <code class="docutils literal notranslate"><span class="pre">&quot;cobyla&quot;</span></code> (SciPy’s COBYLA) measures one point per iteration and may stop before
+<code class="docutils literal notranslate"><span class="pre">max_iterations</span></code> once its steps have become small. <code class="docutils literal notranslate"><span class="pre">&quot;spsa&quot;</span></code> measures two points per iteration,
+always uses every iteration, and has a <code class="docutils literal notranslate"><span class="pre">seed</span></code> for its random directions. Both are behind
+<code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms.optimizers.minimize</span></code>; the circuits of one iteration go to the engine together.
+<code class="docutils literal notranslate"><span class="pre">&quot;cobyla&quot;</span></code> needs SciPy 1.16 or newer, which the package requires: older versions hold one lock for
+the whole process while COBYLA runs, so <code class="docutils literal notranslate"><span class="pre">minimize</span></code> refuses to start it there
+(<code class="docutils literal notranslate"><span class="pre">OptimizerUnavailable</span></code>) rather than let every other run in the process wait.</p></li>
+<li><p><strong>The final point.</strong> The values an optimiser collects on the way are not a fair estimate of where
+it ends up, so the final parameters are measured once more, with four times the shots of an
+iteration (at most 1,000,000): the <code class="docutils literal notranslate"><span class="pre">sample</span></code> step of <code class="docutils literal notranslate"><span class="pre">qaoa-maxcut</span></code> and the <code class="docutils literal notranslate"><span class="pre">measure</span></code> step of
+<code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code>. The reported cut and energy come from that measurement. With <code class="docutils literal notranslate"><span class="pre">&quot;cobyla&quot;</span></code> the final
+parameters are the ones with the best measured value of all iterations, with <code class="docutils literal notranslate"><span class="pre">&quot;spsa&quot;</span></code> the ones after
+its last step.</p></li>
+<li><p><strong>Reading the curves.</strong> With <code class="docutils literal notranslate"><span class="pre">&quot;spsa&quot;</span></code> the value of an iteration is the mean of the two points it
+measured to either side of its current parameters, not a measurement at those parameters.</p></li>
+<li><p><strong>Checked before the first iteration.</strong> The <code class="docutils literal notranslate"><span class="pre">check</span></code> step prepares one circuit as the back end will
+(see <code class="docutils literal notranslate"><span class="pre">ctx.check_circuit</span></code> below) with the shots of the final measurement, the most of the whole run.
+A circuit that gets too wide when it is placed on a device, or would run too long, is refused there and
+not after the optimisation.</p></li>
+<li><p><strong>What the cut is worth.</strong> On a small graph, thousands of random bitstrings contain a maximum cut
+too, so the best cut alone does not show that the optimisation worked. The average does:
+<code class="docutils literal notranslate"><span class="pre">approximation_ratio</span></code> stands next to <code class="docutils literal notranslate"><span class="pre">random_guess_ratio</span></code>, what tossing a coin for every node
+gives on average.</p></li>
+<li><p><strong>What the energy is compared with.</strong> <code class="docutils literal notranslate"><span class="pre">exact</span> <span class="pre">in</span> <span class="pre">STO-3G</span></code> is the lowest eigenvalue of the
+Hamiltonian, worked out without shots or device noise. It is exact for this small basis, not for the
+real molecule.</p></li>
+<li><p><strong>Outputs that depend on the run.</strong> <code class="docutils literal notranslate"><span class="pre">qaoa-maxcut</span></code> finds the true maximum cut by trying every split
+for graphs of up to 16 nodes; beyond that <code class="docutils literal notranslate"><span class="pre">approximation_ratio</span></code> and <code class="docutils literal notranslate"><span class="pre">random_guess_ratio</span></code> are left
+out. <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code> returns
+<code class="docutils literal notranslate"><span class="pre">energy_curve</span></code>, <code class="docutils literal notranslate"><span class="pre">final_energy</span></code>, <code class="docutils literal notranslate"><span class="pre">exact_energy</span></code>, <code class="docutils literal notranslate"><span class="pre">error</span></code> and <code class="docutils literal notranslate"><span class="pre">parameters</span></code> for one bond
+length, and <code class="docutils literal notranslate"><span class="pre">dissociation_curve</span></code> and <code class="docutils literal notranslate"><span class="pre">energies</span></code> for a scan.</p></li>
+<li><p><strong>Limits.</strong> <code class="docutils literal notranslate"><span class="pre">max_iterations</span></code> bounds one optimisation. A scan of <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code> runs one optimisation per
+bond length, each starting from the parameters the previous one ended at; the number of circuits
+of the whole scan is what is checked against <code class="docutils literal notranslate"><span class="pre">max_circuits</span></code>.</p></li>
+<li><p><strong>Bit order.</strong> In <code class="docutils literal notranslate"><span class="pre">qaoa-maxcut</span></code> node <code class="docutils literal notranslate"><span class="pre">i</span></code> is qubit <code class="docutils literal notranslate"><span class="pre">i</span></code>: the rightmost character of a measured
+bitstring is node 0. In <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code> the Hartree-Fock state is <code class="docutils literal notranslate"><span class="pre">01</span></code>.</p></li>
+</ul>
+<p>The Hamiltonian of <code class="docutils literal notranslate"><span class="pre">vqe-h2</span></code> is derived in <code class="docutils literal notranslate"><span class="pre">qbitbridge.algorithms.chemistry.h2_sto3g</span></code> from the bond
+length alone: integrals over the STO-3G basis functions, the molecular orbitals, and the parity
+mapping to two qubits. No chemistry package is needed.</p>
+</section>
+<section id="writing-a-new-template">
+<h2>Writing a new template<a class="headerlink" href="#writing-a-new-template" title="Link to this heading">¶</a></h2>
+<p>A template is one module in <code class="docutils literal notranslate"><span class="pre">qbitbridge/algorithms/</span></code> plus its tests. Use
+<code class="docutils literal notranslate"><span class="pre">bernstein_vazirani.py</span></code> (one circuit) and <code class="docutils literal notranslate"><span class="pre">grover.py</span></code> (several circuits in parallel) as models.</p>
+<section id="files-to-add-or-change">
+<h3>Files to add or change<a class="headerlink" href="#files-to-add-or-change" title="Link to this heading">¶</a></h3>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">qbitbridge/algorithms/&lt;name&gt;.py</span></code>: the template.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">qbitbridge/algorithms/registry.py</span></code>: add the module name to <code class="docutils literal notranslate"><span class="pre">_BUILTIN_MODULES</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/test_&lt;name&gt;.py</span></code>: its tests.</p></li>
+<li><p>The table at the top of this page.</p></li>
+</ol>
+</section>
+<section id="what-the-module-contains">
+<h3>What the module contains<a class="headerlink" href="#what-the-module-contains" title="Link to this heading">¶</a></h3>
+<p><strong>A parameter model.</strong> A <code class="docutils literal notranslate"><span class="pre">pydantic.BaseModel</span></code> with <code class="docutils literal notranslate"><span class="pre">extra=&quot;forbid&quot;</span></code>. Its JSON Schema is what a
+front end builds a form from, so:</p>
+<ul class="simple">
+<li><p>every field, including those of nested models, has a <code class="docutils literal notranslate"><span class="pre">title</span></code> and a <code class="docutils literal notranslate"><span class="pre">description</span></code>;</p></li>
+<li><p>ranges, lengths and patterns are declared on the field (<code class="docutils literal notranslate"><span class="pre">ge</span></code>, <code class="docutils literal notranslate"><span class="pre">le</span></code>, <code class="docutils literal notranslate"><span class="pre">min_length</span></code>,
+<code class="docutils literal notranslate"><span class="pre">pattern</span></code>, …) so that they appear in the schema;</p></li>
+<li><p>a field that is a bitstring says in its description that the rightmost character is qubit 0;</p></li>
+<li><p>checks that involve more than one field go in a <code class="docutils literal notranslate"><span class="pre">model_validator</span></code> and raise <code class="docutils literal notranslate"><span class="pre">ParamError</span></code>
+with a sentence a non-expert can act on.</p></li>
+</ul>
+<p><strong>Pure builder functions.</strong> Parameters to circuits, and counts to results. They import Qiskit inside
+the function body, and never import Prefect, so they can be tested with neither.</p>
+<p><strong>A plan function.</strong> <code class="docutils literal notranslate"><span class="pre">plan(params)</span> <span class="pre">-&gt;</span> <span class="pre">RunPlan</span></code> gives the exact number of qubits and an upper bound
+on the circuits (and on optimiser iterations, or 0) without building a circuit. It is what the
+limits are checked against before anything runs.</p>
+<p><strong>A run function.</strong> <code class="docutils literal notranslate"><span class="pre">run(params,</span> <span class="pre">ctx)</span> <span class="pre">-&gt;</span> <span class="pre">{output</span> <span class="pre">key:</span> <span class="pre">value}</span></code> wraps each stage in <code class="docutils literal notranslate"><span class="pre">ctx.step</span></code>,
+runs circuits with <code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code> and returns one value per declared output:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">run</span><span class="p">(</span><span class="n">params</span><span class="p">:</span> <span class="n">MyParams</span><span class="p">,</span> <span class="n">ctx</span><span class="p">:</span> <span class="n">FlowContext</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
+    <span class="k">with</span> <span class="n">ctx</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="s2">"build"</span><span class="p">,</span> <span class="s2">"Build the circuits"</span><span class="p">,</span> <span class="n">num_qubits</span><span class="o">=</span><span class="n">params</span><span class="o">.</span><span class="n">num_qubits</span><span class="p">)</span> <span class="k">as</span> <span class="n">step</span><span class="p">:</span>
+        <span class="n">circuits</span> <span class="o">=</span> <span class="p">[</span><span class="n">build_circuit</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">point</span><span class="p">)</span> <span class="k">for</span> <span class="n">point</span> <span class="ow">in</span> <span class="n">points</span><span class="p">(</span><span class="n">params</span><span class="p">)]</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">check_circuit</span><span class="p">(</span><span class="n">circuits</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span>           <span class="c1"># the largest one: does it fit?</span>
+        <span class="n">step</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">circuits</span><span class="o">=</span><span class="nb">len</span><span class="p">(</span><span class="n">circuits</span><span class="p">))</span>
+
+    <span class="k">with</span> <span class="n">ctx</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="s2">"run"</span><span class="p">,</span> <span class="s2">"Run the circuits"</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="s2">"circuits"</span><span class="p">):</span>
+        <span class="n">all_counts</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">execute</span><span class="p">(</span><span class="n">circuits</span><span class="p">)</span>        <span class="c1"># counts, in the order of the circuits</span>
+
+    <span class="k">with</span> <span class="n">ctx</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="s2">"analyse"</span><span class="p">,</span> <span class="s2">"Work out the result"</span><span class="p">):</span>
+        <span class="n">analysis</span> <span class="o">=</span> <span class="n">analyse_counts</span><span class="p">(</span><span class="n">params</span><span class="p">,</span> <span class="n">all_counts</span><span class="p">)</span>
+
+    <span class="k">return</span> <span class="p">{</span>
+        <span class="s2">"curve"</span><span class="p">:</span> <span class="n">series_value</span><span class="p">(</span><span class="s2">"x"</span><span class="p">,</span> <span class="s2">"y"</span><span class="p">,</span> <span class="p">[(</span><span class="s2">"measured"</span><span class="p">,</span> <span class="n">analysis</span><span class="p">[</span><span class="s2">"x"</span><span class="p">],</span> <span class="n">analysis</span><span class="p">[</span><span class="s2">"y"</span><span class="p">])]),</span>
+        <span class="s2">"best"</span><span class="p">:</span> <span class="n">scalar_value</span><span class="p">(</span><span class="n">analysis</span><span class="p">[</span><span class="s2">"best"</span><span class="p">]),</span>
+    <span class="p">}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code> submits the circuits to the flow’s task runner in batches, at most
+<code class="docutils literal notranslate"><span class="pre">limits.max_parallel</span></code> at a time, returns the counts in input order and keeps <code class="docutils literal notranslate"><span class="pre">ctx.usage</span></code> up to
+date. A template that loops, such as a variational algorithm, uses one step per iteration, calls
+<code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code> inside it, and may publish a growing result with <code class="docutils literal notranslate"><span class="pre">ctx.output(key,</span> <span class="pre">value)</span></code>;
+<code class="docutils literal notranslate"><span class="pre">qaoa_maxcut.py</span></code> and <code class="docutils literal notranslate"><span class="pre">vqe_h2.py</span></code> do this with the optimisers of <code class="docutils literal notranslate"><span class="pre">optimizers.py</span></code>.</p>
+<p>How many circuits a batch holds follows from how long they take. Handing a batch to a worker costs a tenth of a
+second or more, so small circuits are put together; a worker that has been at a batch for a second starts no
+further circuit of it, and the rest is submitted again, so large circuits run one per batch. Set
+<code class="docutils literal notranslate"><span class="pre">FlowContext.batch_size</span></code> for batches of a fixed size.</p>
+<p>A back end may optimise a circuit on its way to the engine: neighbouring gates that undo each other are
+cancelled and others are merged. That is welcome for most circuits. It defeats one whose repetitions are
+the point, such as gates followed by their inverses that are there to collect noise, a long row of one gate
+that shows how its error adds up, or anything a user wrote gate by gate. Mark such a circuit before it is
+executed:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.sim</span><span class="w"> </span><span class="kn">import</span> <span class="n">PRESERVE_GATES</span>
+
+<span class="n">circuit</span><span class="o">.</span><span class="n">metadata</span> <span class="o">=</span> <span class="p">{</span><span class="o">**</span><span class="p">(</span><span class="n">circuit</span><span class="o">.</span><span class="n">metadata</span> <span class="ow">or</span> <span class="p">{}),</span> <span class="n">PRESERVE_GATES</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
+</pre></div>
+</div>
+<p>It is then still placed, routed and translated, so every gate becomes one or more gates of the device, and
+swaps can be added, but none is dropped. The parameter sweep marks every circuit it runs.</p>
+<p><code class="docutils literal notranslate"><span class="pre">ctx.check_circuit(circuit,</span> <span class="pre">shots)</span></code> makes sure that a circuit can run before anything is submitted. When
+the back end has a <code class="docutils literal notranslate"><span class="pre">prepare</span></code> hook, it calls the hook as a worker will and lets its exception through:
+placing a circuit on a device can make it wider than <code class="docutils literal notranslate"><span class="pre">plan</span></code> knows. Nothing is simulated. Call it
+once with the largest circuit and the largest number of shots of the run; for a template that loops this
+is the final measurement, checked before the first iteration. Choose angles at which no gate can be
+dropped, so not 0.</p>
+<p><strong>A spec.</strong> The module ends by registering its description:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">SPEC</span> <span class="o">=</span> <span class="n">register</span><span class="p">(</span>
+    <span class="n">AlgorithmSpec</span><span class="p">(</span>
+        <span class="nb">id</span><span class="o">=</span><span class="s2">"my-algorithm"</span><span class="p">,</span>                <span class="c1"># kebab-case, never changes</span>
+        <span class="n">version</span><span class="o">=</span><span class="s2">"1.0.0"</span><span class="p">,</span>                  <span class="c1"># minor: an output or a series was added or renamed</span>
+        <span class="n">title</span><span class="o">=</span><span class="s2">"My algorithm"</span><span class="p">,</span>
+        <span class="n">summary</span><span class="o">=</span><span class="s2">"One paragraph on what it does and what the user sees."</span><span class="p">,</span>
+        <span class="n">category</span><span class="o">=</span><span class="s2">"oracle"</span><span class="p">,</span>                <span class="c1"># oracle, search, phase, variational or sweep</span>
+        <span class="n">params_model</span><span class="o">=</span><span class="n">MyParams</span><span class="p">,</span>
+        <span class="n">outputs</span><span class="o">=</span><span class="p">(</span>
+            <span class="n">OutputSpec</span><span class="p">(</span><span class="s2">"curve"</span><span class="p">,</span> <span class="s2">"Measured curve"</span><span class="p">,</span> <span class="s2">"series"</span><span class="p">,</span> <span class="s2">"What the curve shows."</span><span class="p">),</span>
+            <span class="n">OutputSpec</span><span class="p">(</span><span class="s2">"best"</span><span class="p">,</span> <span class="s2">"Best value"</span><span class="p">,</span> <span class="s2">"scalar"</span><span class="p">,</span> <span class="s2">"What the number means."</span><span class="p">),</span>
+        <span class="p">),</span>
+        <span class="n">limits</span><span class="o">=</span><span class="n">Limits</span><span class="p">(</span><span class="n">max_qubits</span><span class="o">=</span><span class="mi">12</span><span class="p">,</span> <span class="n">max_circuits</span><span class="o">=</span><span class="mi">32</span><span class="p">,</span> <span class="n">max_iterations</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">max_parallel</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span> <span class="n">max_run_seconds</span><span class="o">=</span><span class="mi">900</span><span class="p">),</span>
+        <span class="n">run</span><span class="o">=</span><span class="n">run</span><span class="p">,</span>
+        <span class="n">plan</span><span class="o">=</span><span class="n">plan</span><span class="p">,</span>
+    <span class="p">)</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">register</span></code> refuses a spec that breaks these rules, for example a parameter without a description
+or an output of an unknown type.</p>
+</section>
+<section id="testing-a-template">
+<h3>Testing a template<a class="headerlink" href="#testing-a-template" title="Link to this heading">¶</a></h3>
+<p>Tests must not need a simulator to be useful. <code class="docutils literal notranslate"><span class="pre">qbitbridge.sim.testing.fake_engine</span></code> replaces an
+engine with a stand-in that returns the counts a test gives it and records the circuits it received:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.sim</span><span class="w"> </span><span class="kn">import</span> <span class="n">BackendSpec</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.sim.testing</span><span class="w"> </span><span class="kn">import</span> <span class="n">fake_engine</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">qbitbridge.algorithms</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlowContext</span><span class="p">,</span> <span class="n">validate_params</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">test_run_reports_the_secret</span><span class="p">():</span>
+    <span class="n">ctx</span> <span class="o">=</span> <span class="n">FlowContext</span><span class="p">(</span><span class="n">BackendSpec</span><span class="p">(),</span> <span class="n">shots</span><span class="o">=</span><span class="mi">100</span><span class="p">)</span>
+    <span class="k">with</span> <span class="n">fake_engine</span><span class="p">({</span><span class="s2">"1011"</span><span class="p">:</span> <span class="mi">100</span><span class="p">})</span> <span class="k">as</span> <span class="n">engine</span><span class="p">:</span>
+        <span class="n">outputs</span> <span class="o">=</span> <span class="n">SPEC</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">validate_params</span><span class="p">(</span><span class="n">SPEC</span><span class="p">,</span> <span class="p">{</span><span class="s2">"secret"</span><span class="p">:</span> <span class="s2">"1011"</span><span class="p">}),</span> <span class="n">ctx</span><span class="p">)</span>
+    <span class="k">assert</span> <span class="n">outputs</span><span class="p">[</span><span class="s2">"recovered"</span><span class="p">][</span><span class="s2">"value"</span><span class="p">]</span> <span class="o">==</span> <span class="s2">"1011"</span>
+    <span class="k">assert</span> <span class="n">engine</span><span class="o">.</span><span class="n">circuits</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">num_qubits</span> <span class="o">==</span> <span class="mi">5</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">fake_engine(...,</span> <span class="pre">reports={&quot;method&quot;:</span> <span class="pre">&quot;stabilizer&quot;,</span> <span class="pre">&quot;device&quot;:</span> <span class="pre">&quot;CPU&quot;})</span></code> makes it say how it ran a circuit, as
+Aer does.</p>
+<p>Test the circuits by their structure (which qubits a gate acts on, how many gates of each kind), the
+analysis with hand-written counts, and a whole run with the stand-in engine. Tests that execute a
+circuit on a real engine are marked <code class="docutils literal notranslate"><span class="pre">sim</span></code>; they take the engine and device from the environment
+variables <code class="docutils literal notranslate"><span class="pre">QBB_TEST_ENGINE</span></code> (default <code class="docutils literal notranslate"><span class="pre">aer</span></code>) and <code class="docutils literal notranslate"><span class="pre">QBB_TEST_DEVICE</span></code> (default <code class="docutils literal notranslate"><span class="pre">CPU</span></code>) through the
+<code class="docutils literal notranslate"><span class="pre">sim_spec</span></code> fixture. A plain <code class="docutils literal notranslate"><span class="pre">pytest</span></code> leaves them out, and <code class="docutils literal notranslate"><span class="pre">scripts/run_sim_tests.sh</span></code> runs them:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w">                                               </span><span class="c1"># everything that does not simulate</span>
+scripts/run_sim_tests.sh<span class="w">                                       </span><span class="c1"># the simulator tests, on aer / CPU</span>
+<span class="nv">QBB_TEST_ENGINE</span><span class="o">=</span>qsimadv<span class="w"> </span><span class="nv">QBB_TEST_DEVICE</span><span class="o">=</span>GPU<span class="w"> </span>scripts/run_sim_tests.sh
+</pre></div>
+</div>
+</section>
+<section id="checklist">
+<h3>Checklist<a class="headerlink" href="#checklist" title="Link to this heading">¶</a></h3>
+<ul class="simple">
+<li><p>The id is kebab-case and the version is <code class="docutils literal notranslate"><span class="pre">MAJOR.MINOR.PATCH</span></code>.</p></li>
+<li><p>Every parameter has a title and a description; bitstring parameters state the bit order.</p></li>
+<li><p>Invalid parameters raise <code class="docutils literal notranslate"><span class="pre">ParamError</span></code> with a message that says what to change.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">plan</span></code> is exact about qubits, an upper bound on circuits, and builds no circuit.</p></li>
+<li><p>The builder and analysis functions run without Prefect and without a simulator.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">run</span></code> wraps its stages in <code class="docutils literal notranslate"><span class="pre">ctx.step</span></code> and runs every circuit through <code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">run</span></code> calls <code class="docutils literal notranslate"><span class="pre">ctx.check_circuit</span></code> for its largest circuit, at its largest number of shots, before the
+first <code class="docutils literal notranslate"><span class="pre">ctx.execute</span></code>.</p></li>
+<li><p>Every description says what a number is and is not: measured or worked out, with or without noise, and
+picked from how many. A <code class="docutils literal notranslate"><span class="pre">circuit</span></code> output ends with <code class="docutils literal notranslate"><span class="pre">outputs.LOGICAL_CIRCUIT</span></code>.</p></li>
+<li><p>Every declared output is returned in the shape of its type; numbers are plain <code class="docutils literal notranslate"><span class="pre">int</span></code> or <code class="docutils literal notranslate"><span class="pre">float</span></code>.</p></li>
+<li><p>The module is listed in <code class="docutils literal notranslate"><span class="pre">_BUILTIN_MODULES</span></code> and in the table at the top of this page.</p></li>
+<li><p>The tests cover parameters, plan, circuit structure, analysis, a run on the stand-in engine, and,
+marked <code class="docutils literal notranslate"><span class="pre">sim</span></code>, a run on a real engine that checks the physics.</p></li>
+</ul>
+</section>
+</section>
+</section>
+
+
+            <div class="clearer"></div>
+          </div>
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+  <div>
+    <h3><a href="index.html">Table of Contents</a></h3>
+    <ul>
+<li><a class="reference internal" href="#">Algorithm templates</a><ul>
+<li><a class="reference internal" href="#running-a-template-from-the-command-line">Running a template from the command line</a><ul>
+<li><a class="reference internal" href="#on-a-cluster">On a cluster</a></li>
+<li><a class="reference internal" href="#sweeping-a-circuit-of-your-own">Sweeping a circuit of your own</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#running-a-template-from-python">Running a template from Python</a><ul>
+<li><a class="reference internal" href="#what-ran-where">What ran where</a></li>
+<li><a class="reference internal" href="#the-time-budget">The time budget</a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#engines">Engines</a></li>
+<li><a class="reference internal" href="#output-types">Output types</a></li>
+<li><a class="reference internal" href="#variational-templates">Variational templates</a></li>
+<li><a class="reference internal" href="#writing-a-new-template">Writing a new template</a><ul>
+<li><a class="reference internal" href="#files-to-add-or-change">Files to add or change</a></li>
+<li><a class="reference internal" href="#what-the-module-contains">What the module contains</a></li>
+<li><a class="reference internal" href="#testing-a-template">Testing a template</a></li>
+<li><a class="reference internal" href="#checklist">Checklist</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+
+  </div>
+  <div>
+    <h4>Previous topic</h4>
+    <p class="topless"><a href="usage.html"
+                          title="previous chapter">Using QBitBridge</a></p>
+  </div>
+  <div>
+    <h4>Next topic</h4>
+    <p class="topless"><a href="examples.html"
+                          title="next chapter">Example Workflow</a></p>
+  </div>
+  <div role="note" aria-label="source link">
+    <h3>This Page</h3>
+    <ul class="this-page-menu">
+      <li><a href="_sources/algorithms.rst.txt"
+            rel="nofollow">Show Source</a></li>
+    </ul>
+   </div>
+<search id="searchbox" style="display: none" role="search">
+  <h3 id="searchlabel">Quick search</h3>
+    <div class="searchformwrapper">
+    <form class="search" action="search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script>
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="related" role="navigation" aria-label="Related">
+      <h3>Navigation</h3>
+      <ul>
+        <li class="right" style="margin-right: 10px">
+          <a href="genindex.html" title="General Index"
+             >index</a></li>
+        <li class="right" >
+          <a href="py-modindex.html" title="Python Module Index"
+             >modules</a> |</li>
+        <li class="right" >
+          <a href="examples.html" title="Example Workflow"
+             >next</a> |</li>
+        <li class="right" >
+          <a href="usage.html" title="Using QBitBridge"
+             >previous</a> |</li>
+        <li class="nav-item nav-item-0"><a href="index.html">QBitBridge 0.2.0 documentation</a> &#187;</li>
+        <li class="nav-item nav-item-this"><a href="">Algorithm templates</a></li> 
+      </ul>
+    </div>
+    <div class="footer" role="contentinfo">
+    &#169; Copyright 2025, Pascal Jahan Elahi.
+      Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 8.1.3.
+    </div>
+  </body>
+</html>
