@@ -64,10 +64,12 @@ _batches: weakref.WeakValueDictionary[str, Batch] = weakref.WeakValueDictionary(
 def hear(event: tuple) -> None:
     """Take in one event of :data:`TOPIC`. Called by a Dask client, in its event loop: it must not block."""
     try:
-        _, message = event
+        stamp, message = event
         batch = _batches.get(message["batch"])
         if batch is not None:
             batch.hear(message["event"], message["worker"])
+            if batch.progress is not None:
+                batch.progress.hear(message["event"], message["worker"], stamp)
     except Exception as error:
         logger.debug("an event about a batch could not be read: %s", error)
 
@@ -84,6 +86,7 @@ class Batch:
         worker: the address of the worker that has started it. None as long as none has.
         ended: True once that worker is through with it.
         left_at: when its run gave up on it, on this process's monotonic clock.
+        progress: the :class:`~qbitbridge.algorithms.progress.BatchProgress` its reporter hears of. None for a batch nobody reports on.
     """
 
     def __init__(self, start: int = 0, on_start: Callable[[], None] | None = None, reports: bool = False) -> None:
@@ -95,6 +98,7 @@ class Batch:
         self.worker: str | None = None
         self.ended = False
         self.left_at = 0.0
+        self.progress: Any = None
         self.on_start = on_start
         self.on_end: Callable[[], None] | None = None
         self._cancelled = False

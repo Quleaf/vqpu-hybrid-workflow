@@ -276,7 +276,8 @@ The :class:`FlowContext` carries what is specific to one run. Use a new one for 
      - Receives ``step_started``, ``step_updated``, ``step_finished`` and ``output`` calls as the run
        progresses. ``NullReporter`` (the default) ignores them, ``LoggingReporter`` logs them. Steps
        are reported from the flow body on the driver, never from a worker, so a reporter can be any
-       ordinary object.
+       ordinary object. With the optional method ``batch_updated`` it is also told where and when the
+       circuits ran (see :ref:`algorithms_batches`).
    * - ``is_cancelled``
      - A function that returns ``True`` once the run should stop. It is checked before each step,
        before every batch is submitted, while a batch is awaited and after every batch, the last one
@@ -331,6 +332,64 @@ of the cluster and goes in this order:
 
 To follow the batches a run has left behind, the context opens a small Dask client of its own when the
 run gives up on them. It closes as soon as the last of them has finished.
+
+.. _algorithms_batches:
+
+What ran where
+--------------
+
+A reporter can have one more method, ``batch_updated(batch)``, so that whoever started the run can show
+what ran where. It is called when a batch of circuits is submitted and whenever something about it
+changes. ``batch`` is always the full state of the batch and never a difference:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Key
+     - Meaning
+   * - ``n``
+     - Number of the batch within the run, from 1, in order of submission.
+   * - ``step``
+     - Number of the innermost step that was open when the batch was submitted, or ``None``.
+   * - ``first_circuit``, ``circuits``
+     - Index of its first circuit within the run, from 0, and how many it holds.
+   * - ``qubits``, ``shots``
+     - Width of its widest circuit, as the template built it, and shots per circuit.
+   * - ``status``
+     - ``"waiting"``, ``"running"``, and in the end ``"completed"``, ``"failed"`` or ``"cancelled"``.
+   * - ``submitted_at``, ``started_at``, ``finished_at``
+     - ``time.time()`` of the driver, or ``None``. What a worker reports counts from the moment the driver
+       hears it, so the clocks of different hosts are never compared.
+   * - ``worker``
+     - Dask address of the worker that has (last) started it. ``None`` outside Dask.
+   * - ``starts``
+     - How often it was started. Dask starts the batch of a lost worker again on another one, and
+       ``started_at`` and ``worker`` are then the new ones.
+   * - ``engine_seconds``
+     - How long the engine call took. ``None`` until the batch is completed.
+
+.. code-block:: python
+
+   class Watcher(NullReporter):
+       def batch_updated(self, batch):
+           print(batch["n"], batch["status"], batch["worker"])
+
+A batch is completed when its result has been collected. Results are collected in the order of submission,
+so a worker can be through with a batch before that: the batch is then still ``"running"`` and has its
+``finished_at``. The batch whose error ends the run is failed. The others that are out when a run ends early
+are cancelled, although one that is computing runs to its end. Nothing is said about a batch after that.
+
+A start that was not heard of follows from the time the batch says it was at work, and is ``None`` when it
+does not say. Prefect's own task runners are asked a few times per second which batches are running, so there
+a start is first reported a little late and corrected when the result is in.
+
+The method is called by whichever thread learns of a change, and under Dask that is mostly the event loop of
+the Dask client. It must not block, and it must not call ``ctx`` from there. Calls never overlap, and
+the updates of each batch arrive in order. When ``ctx.execute`` returns or raises, the last update about its
+batches has been delivered. An exception in the method is logged and does not harm the run.
+
+``LoggingReporter`` logs these updates at debug level.
 
 The time budget
 ---------------
