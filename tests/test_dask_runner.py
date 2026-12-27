@@ -33,6 +33,12 @@ pytest.importorskip("prefect_dask")
 from qiskit import QuantumCircuit
 
 
+@pytest.fixture(autouse=True)
+def one_circuit_per_batch(monkeypatch):
+    """What follows is about batches, whatever is in them. How they are filled is in test_batch_sizes.py."""
+    monkeypatch.setattr(FlowContext, "batch_size", 1)
+
+
 def in_process_dask_runner():
     """A temporary Dask cluster with one single-threaded worker, all inside this process."""
     from prefect_dask import DaskTaskRunner

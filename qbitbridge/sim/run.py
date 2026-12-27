@@ -37,7 +37,7 @@ from .engines import EngineRunError, EngineUnavailable
 if TYPE_CHECKING:  # pragma: no cover
     from qiskit import QuantumCircuit
 
-__all__ = ["RunResult", "normalise_counts", "run_circuits"]
+__all__ = ["RunResult", "join_results", "normalise_counts", "run_circuits"]
 
 # Instructions that are not gates: they never decide whether a circuit needs decomposing.
 _NON_GATE_OPS = frozenset({"measure", "barrier", "reset", "delay", "snapshot"})
@@ -155,7 +155,9 @@ def _to_target(spec: BackendSpec, circuit: Any) -> Any:
 def _generic_transpile(spec: BackendSpec, circuits: list, transpile_to_target: bool) -> list:
     """The stand-alone path: to the caller's target if there is one, else only what a noisy run needs."""
     if transpile_to_target and (spec.basis_gates or spec.coupling_map):
-        return [_to_target(spec, circuit) for circuit in circuits]
+        # each with the seed it runs with, so that it does not matter which circuits share a call
+        seeds = [None if spec.seed is None else spec.seed + index for index in range(len(circuits))]
+        return [_to_target(replace(spec, seed=seed), circuit) for circuit, seed in zip(circuits, seeds)]
     model_basis = getattr(spec.noise_model, "basis_gates", None)
     if model_basis:
         # A noise model is keyed on gate names, so the circuit has to be written in the model's gates
@@ -521,5 +523,38 @@ def run_circuits(
         engine_version=engine_version,
         device=ran["device"],
         precision=ran["precision"] or engines.default_precision(spec.engine, spec.method, spec.device),
+        metadata=metadata,
+    )
+
+
+# What a result says about each circuit. Where circuits differ, all that occurred is given.
+_SAID_PER_CIRCUIT = ("method", "sampling_mode")
+
+
+def join_results(results: Sequence[RunResult]) -> RunResult:
+    """One result for circuits that one process ran in several calls of :func:`run_circuits`, in this order.
+
+    The counts follow one another and the engine seconds are added up. What can differ from circuit to circuit
+    is joined by ``+``, as in a single call; the other facts are those of the last call.
+    """
+    last = results[-1]
+    if len(results) == 1:
+        return last
+
+    def said(values: Sequence[Any]) -> str | None:
+        return _joined([part for value in values if value is not None for part in str(value).split("+")]) or None
+
+    metadata = dict(last.metadata)
+    for key in _SAID_PER_CIRCUIT:
+        if any(key in result.metadata for result in results):
+            metadata[key] = said([result.metadata.get(key) for result in results])
+    metadata["reported_by_engine"] = all(result.metadata.get("reported_by_engine") for result in results)
+    metadata["noisy"] = any(result.metadata.get("noisy") for result in results)
+    return replace(
+        last,
+        counts=[one for result in results for one in result.counts],
+        seconds=sum(result.seconds for result in results),
+        device=said([result.device for result in results]) or last.device,
+        precision=said([result.precision for result in results]),
         metadata=metadata,
     )

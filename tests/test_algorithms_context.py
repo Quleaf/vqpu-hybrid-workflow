@@ -74,6 +74,12 @@ class Switch:
         return self.on
 
 
+@pytest.fixture(autouse=True)
+def one_circuit_per_batch(monkeypatch):
+    """What follows is about batches, whatever is in them. How they are filled is in test_batch_sizes.py."""
+    monkeypatch.setattr(FlowContext, "batch_size", 1)
+
+
 # --- construction --------------------------------------------------------------------------------
 
 
@@ -375,7 +381,6 @@ def test_larger_batches_keep_order_seeds_and_accounting(recorder):
     assert counts == [{format(index, "04b"): 100 + index} for index in range(7)]
     assert ctx.usage["circuits"] == 7 and ctx.usage["shots"] == 70
     assert [event[2]["circuits_done"] for event in recorder.named("step_updated")] == [3, 6, 7]
-    assert FlowContext.batch_size == 1
 
 
 def test_cancellation_before_submitting_runs_nothing():

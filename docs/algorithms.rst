@@ -654,6 +654,11 @@ date. A template that loops, such as a variational algorithm, uses one step per 
 ``ctx.execute`` inside it, and may publish a growing result with ``ctx.output(key, value)``;
 ``qaoa_maxcut.py`` and ``vqe_h2.py`` do this with the optimisers of ``optimizers.py``.
 
+How many circuits a batch holds follows from how long they take. Handing a batch to a worker costs a tenth of a
+second or more, so small circuits are put together; a worker that has been at a batch for a second starts no
+further circuit of it, and the rest is submitted again, so large circuits run one per batch. Set
+``FlowContext.batch_size`` for batches of a fixed size.
+
 A back end may optimise a circuit on its way to the engine: neighbouring gates that undo each other are
 cancelled and others are merged. That is welcome for most circuits. It defeats one whose repetitions are
 the point, such as gates followed by their inverses that are there to collect noise, a long row of one gate
